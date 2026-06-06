@@ -67,6 +67,22 @@ def create_schema(cur, db, tables, rng):
         cur.execute(ddl)
 
 
+def insert_rows(cur, t, rng, count, start_i, rows_per_stmt=1000):
+    """Insert `count` baris ke `t`, mulai indeks global `start_i`.
+    Return indeks `i` berikutnya (untuk lanjut batch)."""
+    col_names = [c.name for c in t.all_value_columns()]
+    col_list = ", ".join(f"`{c}`" for c in col_names)
+    i = start_i
+    remaining = count
+    while remaining > 0:
+        n = min(rows_per_stmt, remaining)
+        buf = [S.render_row_values(t, rng, i + k) for k in range(n)]
+        cur.execute(f"INSERT INTO `{t.name}` ({col_list}) VALUES " + ", ".join(buf))
+        i += n
+        remaining -= n
+    return i
+
+
 def main():
     load_dotenv()
     ap = argparse.ArgumentParser(description="Seeder MariaDB sampai ~target byte")
@@ -98,7 +114,15 @@ def main():
         create_schema(cur, args.db, tables, rng)
         conn.commit()
         print(f"schema dibuat: {n_tables} tabel di `{args.db}`")
-        # insert data diisi Task A4-A5
+        big_set = {b.name for b in big}
+        for t in tables:
+            if t.name in big_set:
+                continue
+            insert_rows(cur, t, rng, count=t.n_rows, start_i=1,
+                        rows_per_stmt=args.rows_per_stmt)
+        conn.commit()
+        print(f"tabel kecil terisi ({len(tables) - len(big)} tabel)")
+        # bulk big tables diisi Task A5
     finally:
         conn.close()
 
