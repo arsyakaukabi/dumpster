@@ -29,8 +29,30 @@ import os
 import signal
 import ssl
 import sys
+import time
 import urllib.request
 import urllib.error
+
+
+# ---------------------------------------------------------------------------
+# Logging deskriptif: tiap baris bercap waktu + level + indent. Semua ke stderr
+# (stdout dipakai --list). _STAGE menyimpan "posisi sedang apa" untuk konteks
+# error bila ada kegagalan.
+# ---------------------------------------------------------------------------
+_T0 = time.monotonic()
+_STAGE = {"desc": "inisialisasi"}
+
+
+def log(msg, level="*", indent=0):
+    el = time.monotonic() - _T0
+    sys.stderr.write(f"[{el:6.1f}s][{level}] {'  ' * indent}{msg}\n")
+    sys.stderr.flush()
+
+
+def stage(desc, indent=0):
+    """Tandai posisi kerja saat ini (untuk konteks error) lalu umumkan."""
+    _STAGE["desc"] = desc
+    log(desc + " ...", "*", indent)
 
 
 def load_dotenv():
@@ -160,7 +182,10 @@ class Tarik:
                 detail = json.loads(text).get("detail", text)
             except Exception:
                 detail = text
-            raise RuntimeError(f"endpoint error [{status}] pada SQL:\n"
+            detail = str(detail)
+            if len(detail) > 800:
+                detail = detail[:800] + f"… (+{len(detail) - 800} char dipotong)"
+            raise RuntimeError(f"endpoint error [HTTP {status}] pada SQL:\n"
                                f"  {sql}\n  -> {detail}")
         return json.loads(text)
 
@@ -213,21 +238,27 @@ def fmt_value(val, data_type):
 # Discovery (semua lewat information_schema, fully-qualified)
 # ---------------------------------------------------------------------------
 def discover_databases(t, include_system=False):
+    stage("Discovery database (information_schema.schemata)")
     rows = t.query("SELECT schema_name AS s FROM information_schema.schemata "
                    "ORDER BY schema_name")
     dbs = [r["s"] for r in rows]
     if not include_system:
         dbs = [d for d in dbs if d not in SYSTEM_SCHEMAS]
+    log(f"{len(dbs)} database: {', '.join(dbs) or '(kosong)'}", "+")
     return dbs
 
 
 def discover_tables(t, db):
+    stage(f"Discovery tabel di `{db}`", indent=1)
     rows = t.query(
         "SELECT table_name AS n, table_type AS tt "
         "FROM information_schema.tables "
         f"WHERE table_schema = {sql_lit(db)} "
         "ORDER BY FIELD(table_type,'BASE TABLE','VIEW'), table_name")
-    return [(r["n"], r["tt"]) for r in rows]
+    res = [(r["n"], r["tt"]) for r in rows]
+    nbase = sum(1 for _, tt in res if tt != "VIEW")
+    log(f"{len(res)} objek: {nbase} tabel, {len(res) - nbase} view", "+", 1)
+    return res
 
 
 def discover_columns(t, db, table):
@@ -304,6 +335,8 @@ def dump_table_data(t, db, table, columns, sink, batch, progress, src_n=None):
         if _STOP["flag"]:
             progress.paused()
             raise Paused()
+        _STAGE["desc"] = (f"dump `{db}`.`{table}` "
+                          f"(batch offset {offset}/{src_n})")
         rows = t.query(
             f"SELECT {col_list} FROM `{db}`.`{table}` "
             f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
@@ -475,70 +508,132 @@ def main():
 
     t = Tarik(endpoint, kunci=args.kunci, verify=args.verify, security=security)
 
-    if args.db:
-        dbs = [args.db]
+    if security:
+        bits = ["Tor" if getattr(security, "is_tor", False)
+                else (security.proxy_url or "proxy")]
+        if security.impersonate:
+            bits.append(f"impersonate={security.impersonate}")
+        if getattr(security, "rotate_every", 0):
+            bits.append(f"rotate/{security.rotate_every}")
+        sec_desc = "AKTIF (" + ", ".join(bits) + ")"
     else:
-        dbs = discover_databases(t, args.include_system)
+        sec_desc = "tidak (koneksi langsung)"
+    log(f"Source  : {endpoint}")
+    log(f"Security: {sec_desc}")
 
-    if args.list:
-        for db in dbs:
-            print(f"[{db}]")
-            for name, ttype in discover_tables(t, db):
-                cnt = table_count(t, db, name) if ttype == "BASE TABLE" else "-"
-                print(f"   {name:<40} {ttype:<12} rows={cnt}")
-        return
-
-    progmod = load_progress_module()
-    install_pause_handler()
-
-    dest_conf = dict(
-        host=os.environ.get("DEST_DB_HOST", "127.0.0.1"),
-        port=int(os.environ.get("DEST_DB_PORT", "3306")),
-        user=os.environ.get("DEST_DB_USER", "admin"),
-        password=os.environ.get("DEST_DB_PASS", "admin"),
-        charset="utf8mb4",
-    )
-    sink = MariaDBSink(dest_conf)
-    sys.stderr.write(f"Source : {endpoint}\n")
-    sys.stderr.write(f"Security: {'AKTIF' if security else 'tidak (langsung)'}\n")
-
-    if args.dest_db and len(dbs) > 1:
-        sys.stderr.write("WARNING: --dest-db dengan banyak sumber; tabel dari "
-                         "semua db digabung ke satu tujuan (rawan tabrakan nama).\n")
-    ensured = set()
+    sink = None
     try:
+        if args.db:
+            dbs = [args.db]
+            log(f"Database dibatasi ke: `{args.db}`")
+        else:
+            dbs = discover_databases(t, args.include_system)
+
+        if args.list:
+            stage("Listing tabel + hitung baris (tanpa dump)")
+            for db in dbs:
+                print(f"[{db}]")
+                for name, ttype in discover_tables(t, db):
+                    cnt = (table_count(t, db, name)
+                           if ttype == "BASE TABLE" else "-")
+                    print(f"   {name:<40} {ttype:<12} rows={cnt}")
+            log("Listing selesai", "+")
+            return
+
+        progmod = load_progress_module()
+        install_pause_handler()
+
+        dest_conf = dict(
+            host=os.environ.get("DEST_DB_HOST", "127.0.0.1"),
+            port=int(os.environ.get("DEST_DB_PORT", "3306")),
+            user=os.environ.get("DEST_DB_USER", "admin"),
+            password=os.environ.get("DEST_DB_PASS", "admin"),
+            charset="utf8mb4",
+        )
+        stage(f"Koneksi MariaDB tujuan "
+              f"{dest_conf['user']}@{dest_conf['host']}:{dest_conf['port']}")
+        sink = MariaDBSink(dest_conf)
+        log(f"terhubung: {sink.label}", "+")
+
+        if args.dest_db and len(dbs) > 1:
+            log("--dest-db dengan banyak sumber; tabel digabung ke satu "
+                "tujuan (rawan tabrakan nama)", "!")
+
+        ensured = set()
         for db in dbs:
             target = args.dest_db or db
-            sink.ensure_database(target, fresh=args.fresh and target not in ensured)
+            sink.ensure_database(
+                target, fresh=args.fresh and target not in ensured)
             ensured.add(target)
-            sys.stderr.write(f"DB: {db} -> {target}\n")
+            log(f"=== DB `{db}` -> `{target}` ===")
 
             tables = discover_tables(t, db)
+            base = [name for name, ttype in tables if ttype != "VIEW"]
+
             # pass 1: pastikan schema ada (idempotent) supaya count_dest aman
             if not args.no_create:
+                stage(f"Buat schema {len(tables)} objek di `{target}` "
+                      f"(idempotent)", indent=1)
                 for name, ttype in tables:
                     is_view = (ttype == "VIEW")
+                    _STAGE["desc"] = (f"buat schema {'view' if is_view else 'tabel'}"
+                                      f" `{name}`")
                     sink.execute(idempotent_ddl(
                         get_create(t, db, name, is_view), is_view))
+                log("schema siap", "+", 1)
 
-            base = [name for name, ttype in tables if ttype != "VIEW"]
+            stage(f"Hitung baris {len(base)} tabel (sumber & tujuan)", indent=1)
             src_counts = {n: table_count(t, db, n) for n in base}
             grand = sum(src_counts.values())
             done0 = sum(sink.count_dest(n) for n in base)
+            log(f"sumber={grand} baris, sudah di tujuan={done0}, "
+                f"sisa={grand - done0}", "+", 1)
             progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
-            for name in base:
+            for i, name in enumerate(base, 1):
+                stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
+                      f"~{src_counts[name]} baris", indent=1)
                 columns = discover_columns(t, db, name)
-                dump_table_data(t, db, name, columns, sink, args.batch, progress,
-                                src_counts[name])
+                dump_table_data(t, db, name, columns, sink, args.batch,
+                                progress, src_counts[name])
             progress.close()
 
         sink.finish()
+        log("SELESAI", "+")
+
     except Paused:
-        sink.finish()
-        sys.stderr.write("[berhenti] jalankan perintah yang sama untuk lanjut.\n")
+        if sink:
+            sink.finish()
+        log("berhenti; jalankan perintah yang sama untuk lanjut.", "!")
         sys.exit(130)
+    except RuntimeError as e:
+        # error app-level dari endpoint (HTTP>=400): pesannya sudah memuat
+        # SQL + detail dari server.
+        log(f"GAGAL saat: {_STAGE['desc']}", "ERR")
+        sys.stderr.write(str(e) + "\n")
+        if sink:
+            try:
+                sink.finish()
+            except Exception:
+                pass
+        sys.exit(1)
+    except Exception as e:  # noqa: BLE001 — transport/jaringan/lainnya
+        log(f"GAGAL saat: {_STAGE['desc']}", "ERR")
+        log(f"{type(e).__name__}: {e}", "ERR")
+        msg = str(e).lower()
+        if "refused" in msg or "10061" in msg or "connect" in msg:
+            log("petunjuk: proxy/Tor tampaknya tidak jalan. Cek: "
+                "'ss -tlnp | grep 9050' & 'systemctl status tor'.", "!")
+        elif "certificate" in msg or "ssl" in msg:
+            log("petunjuk: masalah verifikasi TLS. Jika endpoint internal "
+                "ber-cert self-signed, set TARIK_VERIFY=false (sadar risiko).", "!")
+        if sink:
+            try:
+                sink.finish()
+            except Exception:
+                pass
+        sys.exit(1)
 
 
 if __name__ == "__main__":
