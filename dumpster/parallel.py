@@ -56,6 +56,8 @@ class DumpTask:
     pk_cols: list = None       # keyset (composite ok)
     lo: int = None             # pk_range half-open [lo, hi)
     hi: int = None
+    resume_after: int = None   # keyset: precomputed MAX(pk) already in dest (None = start from beginning)
+    resume_offset: int = 0     # offset: precomputed COUNT(*) already in dest
 
 
 def build_plan(metas, batch):
@@ -189,10 +191,11 @@ def fetch_pk_range(client, task):
     yield WriteItem(task.table, insert, len(rows), (task.lo, task.hi))
 
 
-def fetch_keyset(client, task, sink, batch):
-    """Whole-table keyset sekuensial. Resume dari MAX(pk) tujuan. Generator
-    menghasilkan WriteItem per batch (done_key None -> resume via MAX(pk))."""
-    last = sink.max_pk(task.table, task.pk_col)
+def fetch_keyset(client, task, batch):
+    """Whole-table keyset sekuensial. Resume dari task.resume_after (precomputed
+    MAX(pk) tujuan). Generator menghasilkan WriteItem per batch (done_key None ->
+    resume via MAX(pk))."""
+    last = task.resume_after
     cols = _col_list(task.columns)
     while True:
         cond = "" if last is None else f"WHERE `{task.pk_col}` > {_lit(last)} "
@@ -207,15 +210,15 @@ def fetch_keyset(client, task, sink, batch):
         last = rows[-1][task.pk_col]
 
 
-def fetch_offset(client, task, sink, batch):
-    """Whole-table OFFSET sekuensial. Resume dari COUNT(*) tujuan."""
+def fetch_offset(client, task, batch):
+    """Whole-table OFFSET sekuensial. Resume dari task.resume_offset (precomputed
+    COUNT(*) tujuan)."""
     from itertools import count
     D = _fmt()
     n_cols = len(task.columns)
     order = D.order_by_clause(None, n_cols)   # no PK -> positional order
     cols = _col_list(task.columns)
-    done = sink.count_dest(task.table)
-    offset = done
+    offset = task.resume_offset
     for _ in count():
         sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
                f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
@@ -261,17 +264,17 @@ class _Abort(Exception):
     pass
 
 
-def _run_task(client, task, sink, batch):
+def _run_task(client, task, batch):
     """Yield WriteItem untuk satu task sesuai lane-nya."""
     if task.lane == "pk_range":
         yield from fetch_pk_range(client, task)
     elif task.lane == "keyset":
-        yield from fetch_keyset(client, task, sink, batch)
+        yield from fetch_keyset(client, task, batch)
     else:
-        yield from fetch_offset(client, task, sink, batch)
+        yield from fetch_offset(client, task, batch)
 
 
-def worker_loop(wid, make_client, task_q, write_q, sink, batch, ctx):
+def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
     """Tarik task sampai habis/abort. Transient gagal -> defer tabel. HTTP
     4xx/5xx (RuntimeError) -> fatal abort. Pause -> stop ambil task baru."""
     client = make_client(wid)
@@ -283,7 +286,7 @@ def worker_loop(wid, make_client, task_q, write_q, sink, batch, ctx):
         except queue.Empty:
             break
         try:
-            for item in _run_task(client, task, sink, batch):
+            for item in _run_task(client, task, batch):
                 if ctx["abort"].is_set():
                     break
                 write_q.put(item)
@@ -322,7 +325,7 @@ def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
 
     workers = [threading.Thread(
         target=worker_loop, daemon=True,
-        args=(i, make_client, task_q, write_q, sink, batch, ctx))
+        args=(i, make_client, task_q, write_q, batch, ctx))
         for i in range(nworkers)]
     for w in workers:
         w.start()

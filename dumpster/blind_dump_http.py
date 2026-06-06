@@ -1064,6 +1064,14 @@ def main():
                                  retries=args.retries, retry_wait=args.retry_wait,
                                  rotate_on_retry=not args.no_rotate_on_retry)
 
+                # Precompute resume cursors in the main thread (single-threaded here)
+                # so workers never touch the sink (pymysql is not thread-safe).
+                for task in resumed:
+                    if task.lane == "keyset":
+                        task.resume_after = sink.max_pk(task.table, task.pk_col)
+                    elif task.lane == "offset":
+                        task.resume_offset = sink.count_dest(task.table)
+
                 summary = PL.run_parallel(
                     resumed, make_client=_make_client, sink=sink,
                     nworkers=args.workers, batch=args.batch,

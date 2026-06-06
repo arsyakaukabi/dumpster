@@ -75,20 +75,16 @@ def test_fetch_pk_range_builds_bounded_query_and_insert():
 
 
 def test_fetch_keyset_resumes_and_advances():
-    """fetch_keyset resumes from max_pk cursor, uses INSERT IGNORE, done_key=None."""
+    """fetch_keyset resumes from task.resume_after (precomputed), uses INSERT IGNORE, done_key=None."""
     cols = [("id", "bigint"), ("val", "varchar")]
     # First query (id > 100) returns two rows; second query (id > 102) returns empty.
     client = FakeClient({
         "WHERE `id` > 100": [{"id": 101, "val": "x"}, {"id": 102, "val": "y"}],
     })
     task = P.DumpTask(db="d", table="t", lane="keyset", columns=cols,
-                      est_rows=2, pk_col="id")
-    sink = FakeSink(max_pk_val=100)
+                      est_rows=2, pk_col="id", resume_after=100)
 
-    items = list(P.fetch_keyset(client, task, sink, batch=500))
-
-    # max_pk called exactly once to get the resume cursor
-    assert sink.max_pk_calls == [("t", "id")]
+    items = list(P.fetch_keyset(client, task, batch=500))
 
     # Exactly one WriteItem produced (second fetch is empty -> stops)
     assert len(items) == 1
@@ -112,20 +108,16 @@ def test_fetch_keyset_resumes_and_advances():
 
 
 def test_fetch_offset_resumes_from_count():
-    """fetch_offset resumes from count_dest offset, uses plain INSERT (not IGNORE), done_key=None."""
+    """fetch_offset resumes from task.resume_offset (precomputed), uses plain INSERT (not IGNORE), done_key=None."""
     cols = [("a", "int"), ("b", "varchar")]
     # First query at OFFSET 5 returns two rows; second at OFFSET 7 returns empty.
     client = FakeClient({
         "OFFSET 5": [{"a": 10, "b": "p"}, {"a": 11, "b": "q"}],
     })
     task = P.DumpTask(db="d", table="t", lane="offset", columns=cols,
-                      est_rows=2)
-    sink = FakeSink(count_dest_val=5)
+                      est_rows=2, resume_offset=5)
 
-    items = list(P.fetch_offset(client, task, sink, batch=500))
-
-    # count_dest called exactly once to determine starting offset
-    assert sink.count_dest_calls == ["t"]
+    items = list(P.fetch_offset(client, task, batch=500))
 
     # Exactly one WriteItem produced (second fetch is empty -> stops)
     assert len(items) == 1
@@ -150,17 +142,14 @@ def test_fetch_offset_resumes_from_count():
 
 def test_run_parallel_dumps_all_lanes_with_fakes():
     cols = [("id", "bigint")]
-    # one pk_range table (2 windows) + one offset table
+    # one pk_range table (2 windows) + one offset table (resume_offset=0, the default)
     tasks = [
         P.DumpTask("d", "big", "pk_range", cols, 5, pk_col="id", lo=0, hi=10),
         P.DumpTask("d", "big", "pk_range", cols, 5, pk_col="id", lo=10, hi=20),
-        P.DumpTask("d", "flat", "offset", [("v", "int")], 3),
+        P.DumpTask("d", "flat", "offset", [("v", "int")], 3),  # resume_offset=0 by default
     ]
 
-    class Sink(FakeSink):
-        def count_dest(self, t):
-            return 0
-    sink = Sink()
+    sink = FakeSink()
 
     rows = {
         "`id` >= 0 AND `id` < 10": [{"id": 1}, {"id": 2}],
@@ -196,7 +185,6 @@ def test_run_parallel_pause_stops_pulling_new_tasks():
     tasks = [P.DumpTask("d", "t", "pk_range", cols, 1, pk_col="id",
                         lo=i * 10, hi=i * 10 + 10) for i in range(20)]
     sink = FakeSink()
-    sink.count_dest = lambda t: 0
     stop = {"flag": True}     # already paused -> no new tasks pulled
 
     summary = P.run_parallel(
@@ -228,3 +216,83 @@ def test_pretest_worker_retries_then_aborts():
                            log=lambda *a, **k: None)
     assert ok2 is True
     assert sec2.rotations == 1
+
+
+def test_workers_never_touch_sink():
+    """Regression: every sink method call must originate from the single Writer
+    thread — no worker thread may touch the sink directly."""
+    import threading
+
+    sink_call_tids = {"execute": [], "record_done": [], "max_pk": [], "count_dest": []}
+
+    class ThreadTrackingSink:
+        def execute(self, sql):
+            sink_call_tids["execute"].append(threading.get_ident())
+
+        def record_done(self, table, lo, hi, n):
+            sink_call_tids["record_done"].append(threading.get_ident())
+
+        def max_pk(self, table, pk_col):
+            sink_call_tids["max_pk"].append(threading.get_ident())
+            return None
+
+        def count_dest(self, table):
+            sink_call_tids["count_dest"].append(threading.get_ident())
+            return 0
+
+    cols_int = [("id", "bigint")]
+    cols_str = [("v", "int")]
+    # Mix of all three lanes; resume fields preset so no sink lookup needed in workers.
+    tasks = [
+        # pk_range: 2 windows
+        P.DumpTask("d", "big", "pk_range", cols_int, 5, pk_col="id", lo=0, hi=10),
+        P.DumpTask("d", "big", "pk_range", cols_int, 5, pk_col="id", lo=10, hi=20),
+        # offset: resume_offset=0 (default, precomputed before run_parallel)
+        P.DumpTask("d", "flat", "offset", cols_str, 3, resume_offset=0),
+        # keyset: resume_after=None (default, precomputed before run_parallel)
+        P.DumpTask("d", "keys", "keyset", cols_int, 2, pk_col="id", resume_after=None),
+    ]
+
+    offset_calls = {"flat": 0}
+    keyset_calls = {"keys": 0}
+
+    def make_client(wid):
+        class C(FakeClient):
+            def query(self, sql):
+                if "FROM `d`.`flat`" in sql:
+                    offset_calls["flat"] += 1
+                    return [{"v": 7}] if offset_calls["flat"] == 1 else []
+                if "FROM `d`.`keys`" in sql:
+                    keyset_calls["keys"] += 1
+                    return [{"id": 1}] if keyset_calls["keys"] == 1 else []
+                return super().query(sql)
+        rows = {
+            "`id` >= 0 AND `id` < 10": [{"id": 1}, {"id": 2}],
+            "`id` >= 10 AND `id` < 20": [{"id": 11}],
+        }
+        return C(rows)
+
+    sink = ThreadTrackingSink()
+    summary = P.run_parallel(
+        tasks, make_client=make_client, sink=sink, nworkers=3, batch=10,
+        on_rows=lambda n: None, stop_flag={"flag": False},
+        log=lambda *a, **k: None)
+
+    assert summary["fatal"] is None
+
+    # max_pk and count_dest must NEVER have been called during the parallel run
+    # (they are only called in the main thread before run_parallel, not shown here
+    # because resume fields are already preset on the tasks).
+    assert sink_call_tids["max_pk"] == [], (
+        "max_pk was called during parallel run — worker touched the sink!")
+    assert sink_call_tids["count_dest"] == [], (
+        "count_dest was called during parallel run — worker touched the sink!")
+
+    # execute and record_done must all come from the same single thread (the Writer).
+    all_writer_tids = sink_call_tids["execute"] + sink_call_tids["record_done"]
+    assert len(all_writer_tids) > 0, "No sink writes happened — test is vacuous"
+    unique_tids = set(all_writer_tids)
+    assert len(unique_tids) == 1, (
+        f"Sink was touched from {len(unique_tids)} distinct threads; "
+        f"expected exactly 1 (the Writer). Thread ids: {unique_tids}"
+    )
