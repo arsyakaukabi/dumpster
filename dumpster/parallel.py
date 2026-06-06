@@ -236,6 +236,23 @@ def _lit(v):
 
 
 # ---------------------------------------------------------------------------
+# Per-worker security & pretest
+# ---------------------------------------------------------------------------
+
+def pretest_worker(security, real_ip, tries=3, log=None):
+    """Pretest anonimitas untuk SATU worker. Coba sampai `tries` kali; pada
+    setiap kegagalan, rotasi identitas (circuit baru). Return True bila lolos."""
+    log = log or (lambda *a, **k: None)
+    for attempt in range(1, tries + 1):
+        text, ok = security.selftest_live(reveal_real_ip=False, real_ip=real_ip)
+        if ok:
+            return True
+        log(f"pretest worker gagal (percobaan {attempt}/{tries})", "!")
+        security.new_identity()
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Concurrency engine
 # ---------------------------------------------------------------------------
 

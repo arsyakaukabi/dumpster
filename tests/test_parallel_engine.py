@@ -205,3 +205,26 @@ def test_run_parallel_pause_stops_pulling_new_tasks():
         log=lambda *a, **k: None)
     assert summary["paused"] is True
     assert len(sink.executed) == 0
+
+
+def test_pretest_worker_retries_then_aborts():
+    class FakeSec:
+        def __init__(self, results):
+            self.results = list(results)
+            self.rotations = 0
+        def new_identity(self):
+            self.rotations += 1
+        def selftest_live(self, reveal_real_ip=False, real_ip=None):
+            return ("report", self.results.pop(0))
+    # all fail -> after 3 tries returns False
+    sec = FakeSec([False, False, False, False])
+    ok = P.pretest_worker(sec, real_ip="1.2.3.4", tries=3,
+                          log=lambda *a, **k: None)
+    assert ok is False
+    assert sec.rotations == 3       # rotated before each retry
+
+    sec2 = FakeSec([False, True])   # succeeds on 2nd
+    ok2 = P.pretest_worker(sec2, real_ip="1.2.3.4", tries=3,
+                           log=lambda *a, **k: None)
+    assert ok2 is True
+    assert sec2.rotations == 1
