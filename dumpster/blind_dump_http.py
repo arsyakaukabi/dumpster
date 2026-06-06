@@ -227,6 +227,14 @@ def discover_pk(t, db, table):
     return [r["n"] for r in rows]
 
 
+def order_by_clause(pk_cols, n_cols):
+    """ORDER BY deterministik: pakai PK/unique bila ada, else semua kolom
+    posisional (1..n). Syarat agar OFFSET-resume stabil antar-run."""
+    if pk_cols:
+        return ", ".join(f"`{c}`" for c in pk_cols)
+    return ", ".join(str(i) for i in range(1, n_cols + 1))
+
+
 def get_create(t, db, table, is_view):
     kind = "VIEW" if is_view else "TABLE"
     rows = t.query(f"SHOW CREATE {kind} `{db}`.`{table}`")
