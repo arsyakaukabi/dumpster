@@ -276,6 +276,23 @@ def is_bookkeeping(table_name):
     """Tabel state milik dumpster sendiri (checkpoint) — jangan di-discover/dump."""
     return str(table_name).startswith(BOOKKEEPING_PREFIX)
 
+
+def validate_workers(nworkers, has_remote):
+    """Tegakkan aturan paralel: >1 worker WAJIB transport remote (Tor/proxy).
+    Warn bila >8. SystemExit bila melanggar."""
+    if nworkers <= 1:
+        return None
+    if not has_remote:
+        log("--workers > 1 diblokir tanpa transport remote (Tor/proxy). "
+            "Paralel = banyak request anonim; tanpa Tor/proxy itu burst dari "
+            "satu IP. Pakai --tor/--proxy, atau --workers 1.", "ERR")
+        sys.exit(2)
+    if nworkers > 8:
+        log(f"--workers {nworkers}: beban Tor + DB sumber + jejak {nworkers} "
+            f"exit IP. Pastikan max_connections sumber cukup.", "!")
+    return None
+
+
 # klasifikasi DATA_TYPE (dari information_schema.columns.DATA_TYPE)
 NUMERIC_TYPES = {
     "int", "bigint", "smallint", "tinyint", "mediumint",
@@ -771,6 +788,10 @@ def main():
                                   or 100000),
                       help="batas char response yang ditulis ke transcript "
                            "(0 = tanpa batas; hati-hati ukuran file)")
+    diag.add_argument("--workers", type=int,
+                      default=int(os.environ.get("TARIK_WORKERS", "1") or 1),
+                      help="jumlah worker paralel untuk fase dump (default 1). "
+                           ">1 wajib Tor/proxy.")
     args = ap.parse_args()
 
     # resolusi endpoint
@@ -781,13 +802,9 @@ def main():
         endpoint = "https://localhost:8000/tarik"
 
     # --- tentukan apakah layer security dipakai ---
-    use_secure = (args.secure or bool(args.proxy) or bool(args.jitter)
-                  or args.no_rotate_ua or args.anon_selftest
-                  or args.anon_selftest_live or args.tor
-                  or bool(args.impersonate) or args.rotate_every > 0
-                  or args.opsec_strict)
-    if args.no_secure:
-        use_secure = False
+    # Security ON by default (opt-out --no-secure). Paralel & target sungguhan
+    # mengandalkan ini; matikan eksplisit hanya untuk server lokal sendiri.
+    use_secure = not args.no_secure
 
     security = None
     if use_secure:
