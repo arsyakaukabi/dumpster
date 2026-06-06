@@ -83,6 +83,17 @@ def insert_rows(cur, t, rng, count, start_i, rows_per_stmt=1000):
     return i
 
 
+def data_length(cur, db):
+    cur.execute("SELECT IFNULL(SUM(DATA_LENGTH),0) "
+                "FROM information_schema.tables WHERE table_schema=%s", (db,))
+    return int(cur.fetchone()[0])
+
+
+def analyze(cur, names):
+    cur.execute("ANALYZE TABLE " + ", ".join(f"`{n}`" for n in names))
+    cur.fetchall()  # ANALYZE mengembalikan baris status
+
+
 def main():
     load_dotenv()
     ap = argparse.ArgumentParser(description="Seeder MariaDB sampai ~target byte")
@@ -122,7 +133,29 @@ def main():
                         rows_per_stmt=args.rows_per_stmt)
         conn.commit()
         print(f"tabel kecil terisi ({len(tables) - len(big)} tabel)")
-        # bulk big tables diisi Task A5
+        next_i = {b.name: 1 for b in big}
+        inserted = {b.name: 0 for b in big}
+        big_names = [b.name for b in big]
+        t0 = time.monotonic()
+        size = data_length(cur, args.db)
+        while size < args.target_bytes:
+            for bt in big:
+                next_i[bt.name] = insert_rows(cur, bt, rng,
+                                              count=args.commit_every,
+                                              start_i=next_i[bt.name],
+                                              rows_per_stmt=args.rows_per_stmt)
+                inserted[bt.name] += args.commit_every
+                conn.commit()
+            analyze(cur, big_names)
+            size = data_length(cur, args.db)
+            total_rows = sum(inserted.values())
+            rate = total_rows / max(1e-6, time.monotonic() - t0)
+            sys.stderr.write(
+                f"\r{size/1e6:8.1f}/{args.target_bytes/1e6:.0f} MB  "
+                f"rows={total_rows:,}  {rate:,.0f} rows/s")
+            sys.stderr.flush()
+        sys.stderr.write("\n")
+        print(f"selesai: {size/1e6:.1f} MB, rows_big={inserted}")
     finally:
         conn.close()
 
