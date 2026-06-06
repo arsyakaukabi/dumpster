@@ -233,3 +233,92 @@ def _lit(v):
     if isinstance(v, (int, float)):
         return str(v)
     return D.sql_lit(v)
+
+
+# ---------------------------------------------------------------------------
+# Concurrency engine
+# ---------------------------------------------------------------------------
+
+class _Abort(Exception):
+    """Sinyal abort internal (dipakai di masa depan bila perlu raise)."""
+    pass
+
+
+def _run_task(client, task, sink, batch):
+    """Yield WriteItem untuk satu task sesuai lane-nya."""
+    if task.lane == "pk_range":
+        yield from fetch_pk_range(client, task)
+    elif task.lane == "keyset":
+        yield from fetch_keyset(client, task, sink, batch)
+    else:
+        yield from fetch_offset(client, task, sink, batch)
+
+
+def worker_loop(wid, make_client, task_q, write_q, sink, batch, ctx):
+    """Tarik task sampai habis/abort. Transient gagal -> defer tabel. HTTP
+    4xx/5xx (RuntimeError) -> fatal abort. Pause -> stop ambil task baru."""
+    client = make_client(wid)
+    while not ctx["abort"].is_set():
+        if ctx["stop_flag"].get("flag"):
+            break
+        try:
+            task = task_q.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            for item in _run_task(client, task, sink, batch):
+                if ctx["abort"].is_set():
+                    break
+                write_q.put(item)
+        except RuntimeError as e:        # HTTP >= 400: jawaban server nyata = bug
+            ctx["fatal"] = ctx["fatal"] or e
+            ctx["abort"].set()
+        except Exception as e:           # noqa: BLE001 — transient pasca-retry
+            with ctx["lock"]:
+                ctx["deferred"].add(task.table)
+            ctx["log"](f"worker {wid}: tabel `{task.table}` ditunda: "
+                       f"{type(e).__name__}: {e}", "!")
+        finally:
+            task_q.task_done()
+
+
+def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
+                 stop_flag, log, queue_max=64):
+    """Jalankan plan paralel. Return summary dict:
+    {written, deferred:[...], fatal:Exception|None, paused:bool}."""
+    task_q = queue.Queue()
+    for t in tasks:
+        task_q.put(t)
+    write_q = queue.Queue(maxsize=queue_max)
+
+    writer = Writer(sink, write_q, on_rows=on_rows)
+    writer.start()
+
+    ctx = {
+        "abort": threading.Event(),
+        "fatal": None,
+        "deferred": set(),
+        "lock": threading.Lock(),
+        "stop_flag": stop_flag,
+        "log": log,
+    }
+
+    workers = [threading.Thread(
+        target=worker_loop, daemon=True,
+        args=(i, make_client, task_q, write_q, sink, batch, ctx))
+        for i in range(nworkers)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+
+    writer.close()       # sentinel + join: drains remaining items
+
+    # writer error (DB write failure) is fatal too
+    fatal = ctx["fatal"] or writer.error
+    return {
+        "written": writer.written,
+        "deferred": sorted(ctx["deferred"]),
+        "fatal": fatal,
+        "paused": bool(stop_flag.get("flag")),
+    }

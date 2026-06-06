@@ -146,3 +146,62 @@ def test_fetch_offset_resumes_from_count():
     assert it.nrows == 2
     assert "INSERT INTO `t`" in it.insert_sql
     assert "INSERT IGNORE" not in it.insert_sql
+
+
+def test_run_parallel_dumps_all_lanes_with_fakes():
+    cols = [("id", "bigint")]
+    # one pk_range table (2 windows) + one offset table
+    tasks = [
+        P.DumpTask("d", "big", "pk_range", cols, 5, pk_col="id", lo=0, hi=10),
+        P.DumpTask("d", "big", "pk_range", cols, 5, pk_col="id", lo=10, hi=20),
+        P.DumpTask("d", "flat", "offset", [("v", "int")], 3),
+    ]
+
+    class Sink(FakeSink):
+        def count_dest(self, t):
+            return 0
+    sink = Sink()
+
+    rows = {
+        "`id` >= 0 AND `id` < 10": [{"id": 1}, {"id": 2}],
+        "`id` >= 10 AND `id` < 20": [{"id": 11}],
+        "FROM `d`.`flat`": [{"v": 7}],     # offset returns one batch then empty
+    }
+    calls = {"flat": 0}
+
+    def make_client(i):
+        # offset client must return empty on 2nd page to terminate
+        class C(FakeClient):
+            def query(self, sql):
+                if "FROM `d`.`flat`" in sql:
+                    calls["flat"] += 1
+                    return [{"v": 7}] if calls["flat"] == 1 else []
+                return super().query(sql)
+        return C(rows)
+
+    summary = P.run_parallel(
+        tasks, make_client=make_client, sink=sink, nworkers=2, batch=10,
+        on_rows=lambda n: None, stop_flag={"flag": False},
+        log=lambda *a, **k: None)
+    assert summary["deferred"] == []
+    assert summary["fatal"] is None
+    # 3 windows/pages of data inserted (2 pk_range non-empty + 1 offset page)
+    inserts = [s for s in sink.executed if s.startswith("INSERT")]
+    assert len(inserts) == 3
+    assert ("big", 0, 10, 2) in sink.done and ("big", 10, 20, 1) in sink.done
+
+
+def test_run_parallel_pause_stops_pulling_new_tasks():
+    cols = [("id", "bigint")]
+    tasks = [P.DumpTask("d", "t", "pk_range", cols, 1, pk_col="id",
+                        lo=i * 10, hi=i * 10 + 10) for i in range(20)]
+    sink = FakeSink()
+    sink.count_dest = lambda t: 0
+    stop = {"flag": True}     # already paused -> no new tasks pulled
+
+    summary = P.run_parallel(
+        tasks, make_client=lambda i: FakeClient({}), sink=sink, nworkers=2,
+        batch=10, on_rows=lambda n: None, stop_flag=stop,
+        log=lambda *a, **k: None)
+    assert summary["paused"] is True
+    assert len(sink.executed) == 0
