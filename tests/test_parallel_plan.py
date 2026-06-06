@@ -68,3 +68,11 @@ def test_remaining_windows():
     assert P.remaining_windows(wins, done) == [(0, 10), (20, 30)]
     assert P.remaining_windows(wins, set()) == wins
     assert P.remaining_windows(wins, {(0, 10), (10, 20), (20, 30)}) == []
+
+
+def test_is_bookkeeping_table():
+    import blind_dump_http as D
+    assert D.is_bookkeeping("_dumpster_done") is True
+    assert D.is_bookkeeping("_dumpster_anything") is True
+    assert D.is_bookkeeping("users") is False
+    assert D.is_bookkeeping("dumpster_x") is False  # must start with _dumpster

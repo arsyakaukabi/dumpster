@@ -267,6 +267,13 @@ SYSTEM_SCHEMAS = {
     "information_schema", "performance_schema", "mysql", "sys",
 }
 
+BOOKKEEPING_PREFIX = "_dumpster"
+
+
+def is_bookkeeping(table_name):
+    """Tabel state milik dumpster sendiri (checkpoint) — jangan di-discover/dump."""
+    return str(table_name).startswith(BOOKKEEPING_PREFIX)
+
 # klasifikasi DATA_TYPE (dari information_schema.columns.DATA_TYPE)
 NUMERIC_TYPES = {
     "int", "bigint", "smallint", "tinyint", "mediumint",
@@ -464,7 +471,7 @@ def discover_tables(t, db):
         "FROM information_schema.tables "
         f"WHERE table_schema = {sql_lit(db)} "
         "ORDER BY FIELD(table_type,'BASE TABLE','VIEW'), table_name")
-    res = [(r["n"], r["tt"]) for r in rows]
+    res = [(r["n"], r["tt"]) for r in rows if not is_bookkeeping(r["n"])]
     nbase = sum(1 for _, tt in res if tt != "VIEW")
     log(f"{len(res)} objek: {nbase} tabel, {len(res) - nbase} view", "+", 1)
     return res
