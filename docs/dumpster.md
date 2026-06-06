@@ -1,0 +1,187 @@
+# Dumpster — `dumpster/blind_dump_http.py`
+
+Blind dumper: rekonstruksi **seluruh database** dari nol (tak tahu skema apa pun),
+**hanya** lewat endpoint `/tarik`, lalu tulis ke **MariaDB tujuan** (default) atau
+**file `.sql`**. Bisa jalan **tanpa** maupun **dengan** layer security.
+
+> Layer security didokumentasikan terpisah: [security-layer.md](security-layer.md).
+> Dokumen ini fokus ke dumpster & cara pakainya.
+
+---
+
+## 1. Cara kerja singkat
+
+1. **Discovery** (semua via `information_schema`, dikirim sebagai SQL ke `/tarik`):
+   - database → `schemata`
+   - tabel + view → `tables`
+   - kolom + `DATA_TYPE` → `columns`
+   - primary key → `statistics` (untuk paginasi stabil)
+2. **DDL**: `SHOW CREATE TABLE/VIEW` apa adanya (index, FK, CHECK ikut). Qualifier
+   db sumber di-strip (mis. `` `seed_random_db`.`latest` `` → `` `latest` ``) agar
+   objek mendarat di db tujuan saat di-remap — seperti `mysqldump`.
+3. **Data**: `SELECT … LIMIT/OFFSET` per batch. Endpoint mengembalikan JSON
+   (tipe sudah di-convert: datetime→ISO, Decimal→number, biner→`0x…`hex), jadi
+   literal SQL **direkonstruksi** dari `DATA_TYPE` kolom.
+4. **Tulis** ke sink: MariaDB tujuan (default) atau file `.sql`.
+
+Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
+`curl_cffi`/`python3-socks` hanya bila layer security dipakai.
+
+---
+
+## 2. Opsi CLI
+
+### Source (endpoint)
+| Flag | Arti | Default |
+|------|------|---------|
+| `--endpoint URL` | URL lengkap `/tarik` | `TARIK_ENDPOINT` (`.env`) |
+| `--url BASE` | base URL, otomatis +`/tarik` | — |
+| `--kunci MODE` | mode endpoint | `TARIK_KUNCI` / `direct` |
+| `--verify` | verifikasi TLS | `TARIK_VERIFY` / off |
+| `--db NAMA` | batasi ke satu database sumber | semua (non-sistem) |
+| `--include-system` | ikutkan `mysql`/`sys`/dll | off |
+| `--list` | list saja, tanpa dump | — |
+| `--no-create` | jangan keluarkan DDL `CREATE` | off |
+| `--batch N` | baris per `INSERT`/halaman | 500 |
+
+### Destination (tujuan tulis)
+| Flag | Arti | Default |
+|------|------|---------|
+| *(tanpa `--out`)* | tulis ke **MariaDB** `DEST_DB_*` | (default) |
+| `--out FILE.sql` | tulis ke file `.sql` (`-` = stdout) | — |
+| `--dest-db NAMA` | nama db tujuan (remap) | `DEST_DB_NAME` |
+
+### Security (opsional) — lihat [security-layer.md](security-layer.md)
+`--secure`, `--no-secure`, `--tor`, `--tor-port N`, `--impersonate chrome124`,
+`--proxy socks5h://…`, `--jitter min,max`, `--no-rotate-ua`, `--seed N`,
+`--debug`, `--anon-selftest`.
+
+---
+
+## 3. Konfigurasi `.env`
+
+Dibaca otomatis dari root proyek (loader stdlib; env shell tetap menang).
+
+| Var | Dipakai |
+|-----|---------|
+| `TARIK_ENDPOINT`, `TARIK_KUNCI`, `TARIK_VERIFY` | source endpoint |
+| `DEST_DB_HOST/PORT/USER/PASS`, `DEST_DB_NAME` | MariaDB tujuan |
+| `TARIK_TOR`, `TARIK_IMPERSONATE`, `TARIK_PROXY`, `TARIK_JITTER_*`, … | layer security |
+
+---
+
+## 4. Cara pakai — TANPA layer security (default)
+
+Transport polos: koneksi langsung, header minimal (server target melihat
+`User-Agent: Python-urllib/3.x`). Cocok untuk target lokal/tepercaya.
+
+```bash
+cd dumpster
+
+# intip: ada database/tabel apa (tanpa menulis apa pun)
+python3 blind_dump_http.py --list
+
+# dump satu db -> tulis LANGSUNG ke MariaDB tujuan (DEST_DB_* di .env)
+python3 blind_dump_http.py --db seed_random_db
+
+# dump -> file .sql (bukan ke DB)
+python3 blind_dump_http.py --db seed_random_db --out dump.sql
+python3 blind_dump_http.py --db seed_random_db --out -        # ke stdout
+
+# dump semua database non-sistem
+python3 blind_dump_http.py
+
+# remap nama db tujuan, naikkan batch, skip DDL
+python3 blind_dump_http.py --db seed_random_db --dest-db salinan --batch 2000 --no-create
+```
+
+Baris status saat dump menampilkan `Security : tidak (langsung)`.
+
+---
+
+## 5. Cara pakai — DENGAN layer security
+
+Aktif otomatis bila salah satu flag security diberikan (`--secure`, `--tor`,
+`--impersonate`, `--proxy`, `--jitter`, `--no-rotate-ua`), atau paksa dengan
+`--secure`. Paksa nonaktif walau env terisi: `--no-secure`.
+
+```bash
+cd dumpster
+
+# (a) TLS-impersonation Chrome — JA3 jadi Chrome (cocok utk endpoint LOKAL,
+#     karena Tor tak bisa localhost). Header browser konsisten.
+python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db
+
+# (b) Full anonim ke endpoint REMOTE publik: Tor + impersonation + verify TLS
+python3 blind_dump_http.py --tor --impersonate chrome124 --verify \
+    --endpoint https://target.example/tarik --db namadb
+
+# (c) Proxy manual (mis. SOCKS lain) + jitter antar request
+python3 blind_dump_http.py --proxy socks5h://127.0.0.1:1080 --jitter 0.3,1.5 \
+    --db seed_random_db
+
+# (d) UA rotation saja (urllib), tanpa proxy
+python3 blind_dump_http.py --secure --db seed_random_db
+
+# (e) intip konfigurasi security tanpa mengirim apa pun
+python3 blind_dump_http.py --tor --impersonate chrome124 --anon-selftest
+
+# (f) debug: cetak transport/UA/sleep tiap request
+python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db --debug
+```
+
+Baris status menampilkan `Security : AKTIF`. Konfigurasi default bisa juga
+ditaruh di `.env` (`TARIK_TOR`, `TARIK_IMPERSONATE`, …) lalu cukup `--secure`.
+
+> ⚠️ **Tor tidak menjangkau `localhost`.** `--tor` hanya untuk endpoint **remote
+> publik**. Untuk endpoint lokal, pakai `--impersonate` saja.
+
+---
+
+## 6. Wrapper `run_dump.sh`
+
+Dari root proyek (memastikan service hidup + memakai `--db` dari `.env` bila tak
+disebut; argumen diteruskan apa adanya ke dumper):
+
+```bash
+./run_dump.sh                       # tanpa security -> MariaDB tujuan
+./run_dump.sh --list                # intip
+./run_dump.sh --out a.sql           # ke file
+./run_dump.sh --impersonate chrome124   # dengan security
+```
+
+---
+
+## 7. Output
+
+- **MariaDB tujuan (default)**: tiap run menulis `SET FOREIGN_KEY_CHECKS=0`,
+  `CREATE DATABASE IF NOT EXISTS <target>`, `USE`, lalu `DROP`+`CREATE`+`INSERT`
+  per objek, ditutup `FOREIGN_KEY_CHECKS=1`. `target` = `--dest-db` atau nama db
+  sumber. **DROP TABLE/VIEW** dijalankan — pastikan db tujuan memang sasaran.
+- **File `.sql` (`--out`)**: dump portabel berisi header + DDL + `INSERT`.
+
+---
+
+## 8. Catatan & batasan
+
+- Verifikasi hasil (round-trip) gampang: restore `.sql`/db tujuan lalu bandingkan
+  `COUNT(*)` atau `BIT_XOR(CRC32(...))` dengan sumber.
+- Ke target **remote**: selalu `--verify` (cert valid) — tanpa itu exit
+  node/proxy bisa MITM koneksi "terenkripsi".
+- Layer security **tidak** menutup: **pola perilaku** (enumerasi
+  `information_schema`) dan **isi SQL** — server target tetap mendekripsi &
+  melihatnya. "Anonim" relatif terhadap target.
+- Pagination `LIMIT/OFFSET` diurutkan by PK (bila ada) agar konsisten; tabel
+  tanpa PK diurutkan `ORDER BY 1`.
+
+---
+
+## Ringkas
+
+| | Tanpa security | Dengan security |
+|---|---|---|
+| Transport | urllib langsung | urllib+PySocks **atau** curl_cffi |
+| Server lihat UA | `Python-urllib/3.x` | browser (rotasi / impersonate) |
+| IP | asli | exit Tor/proxy (bila remote) |
+| JA3 | python | Chrome (bila `--impersonate`) |
+| Aktivasi | default | `--secure`/`--tor`/`--impersonate`/… |

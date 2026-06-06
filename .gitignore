@@ -1,0 +1,17 @@
+# secrets / config lokal
+.env
+
+# TLS dev certs
+service/cert.pem
+service/key.pem
+
+# artefak generate
+seeder/seed.sql
+dumpster/dump_http.sql
+**/*.sql
+
+# runtime
+server.log
+server.pid
+__pycache__/
+*.pyc
