@@ -513,6 +513,27 @@ def discover_pk(t, db, table):
     return [r["n"] for r in rows]
 
 
+def discover_pk_bounds(t, db, table, pk_col):
+    """MIN/MAX PK numerik di sumber, untuk partisi pk_range. (None, None) bila kosong."""
+    rows = t.query(f"SELECT MIN(`{pk_col}`) AS lo, MAX(`{pk_col}`) AS hi "
+                   f"FROM `{db}`.`{table}`")
+    r = rows[0]
+    return r.get("lo"), r.get("hi")
+
+
+def build_table_meta(t, db, name, src_rows):
+    """Kumpulkan metadata satu tabel untuk parallel.build_plan."""
+    columns = discover_columns(t, db, name)
+    col_types = {c[0]: c[1] for c in columns}
+    pk = discover_pk(t, db, name)
+    meta = {"db": db, "table": name, "pk_cols": pk, "col_types": col_types,
+            "columns": columns, "rows": src_rows, "min_pk": None, "max_pk": None}
+    import parallel as PL
+    if PL.choose_lane(pk, col_types) == "pk_range":
+        meta["min_pk"], meta["max_pk"] = discover_pk_bounds(t, db, name, pk[0])
+    return meta
+
+
 def order_by_clause(pk_cols, n_cols):
     """ORDER BY deterministik: pakai PK bila ada, else semua kolom
     posisional (1..n). Syarat agar OFFSET-resume stabil antar-run."""
@@ -887,6 +908,11 @@ def main():
         if not ok:
             log("Anonimitas gagal tapi --force diberikan; lanjut.", "!")
 
+    _REAL_IP = None
+    validate_workers(args.workers, has_remote=bool(security and security.proxy_url))
+    if use_secure and args.workers > 1:
+        _REAL_IP = seclayer.capture_real_ip()
+
     sink = None
     LIVE.start()
     try:
@@ -990,12 +1016,60 @@ def main():
             progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
-            for i, name in enumerate(base, 1):
-                stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
-                      f"~{src_counts[name]} baris", indent=1)
-                columns = discover_columns(t, db, name)
-                dump_table_data(t, db, name, columns, sink, args.batch,
-                                progress, src_counts[name])
+            import parallel as PL
+            if args.workers <= 1:
+                # --- jalur sekuensial (perilaku lama, tetap dipertahankan) ---
+                for i, name in enumerate(base, 1):
+                    stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
+                          f"~{src_counts[name]} baris", indent=1)
+                    columns = discover_columns(t, db, name)
+                    dump_table_data(t, db, name, columns, sink, args.batch,
+                                    progress, src_counts[name])
+            else:
+                # --- jalur paralel ---
+                stage(f"Dump paralel {len(base)} tabel, {args.workers} worker",
+                      indent=1)
+                sink.ensure_checkpoint()
+                metas = [build_table_meta(t, db, name, src_counts[name])
+                         for name in base]
+                plan = PL.build_plan(metas, args.batch)
+                # buang jendela pk_range yang sudah tercatat checkpoint (resume)
+                resumed = []
+                for task in plan:
+                    if task.lane == "pk_range":
+                        done = sink.load_done(task.table)
+                        if (task.lo, task.hi) in done:
+                            continue
+                    resumed.append(task)
+
+                def _make_client(_wid):
+                    sec_w = seclayer.from_env(
+                        proxy=args.proxy, tor=args.tor, tor_proxy=tor_proxy,
+                        impersonate=args.impersonate, jitter=args.jitter,
+                        rotate_ua=not args.no_rotate_ua, seed=args.seed,
+                        debug=args.debug, verify=verify_override,
+                        rotate_every=args.rotate_every, rotate_mode=args.rotate_mode,
+                        opsec_strict=args.opsec_strict, jitter_dist=args.jitter_dist)
+                    if not PL.pretest_worker(sec_w, real_ip=_REAL_IP,
+                                             tries=3, log=log):
+                        raise RuntimeError(
+                            f"worker {_wid}: pretest anonimitas gagal 3x")
+                    return Tarik(endpoint, kunci=args.kunci, verify=args.verify,
+                                 timeout=args.timeout, security=sec_w,
+                                 retries=args.retries, retry_wait=args.retry_wait,
+                                 rotate_on_retry=not args.no_rotate_on_retry)
+
+                summary = PL.run_parallel(
+                    resumed, make_client=_make_client, sink=sink,
+                    nworkers=args.workers, batch=args.batch,
+                    on_rows=progress.update, stop_flag=_STOP, log=log)
+                if summary["fatal"] is not None:
+                    raise summary["fatal"]
+                if summary["deferred"]:
+                    log(f"{len(summary['deferred'])} tabel ditunda: "
+                        + ", ".join(f"`{n}`" for n in summary["deferred"]), "!", 1)
+                if summary["paused"]:
+                    raise Paused()
             progress.close()
             if deferred:
                 log(f"{len(deferred)} tabel ditunda (COUNT gagal): "
