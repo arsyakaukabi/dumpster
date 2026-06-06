@@ -101,3 +101,50 @@ def range_key(lo, hi):
 def parse_done_rows(rows):
     """rows: iterable of (lo, hi). -> set of (int, int)."""
     return {(int(lo), int(hi)) for lo, hi in rows}
+
+
+@dataclass
+class WriteItem:
+    table: str
+    insert_sql: str
+    nrows: int
+    done_key: tuple = None     # (lo, hi) untuk pk_range; None untuk offset/keyset
+
+
+_SENTINEL = object()
+
+
+class Writer(threading.Thread):
+    """Konsumen tunggal: memiliki SATU koneksi sink, menulis serial, lalu
+    mencatat checkpoint (data-dulu-baru-checkpoint). Error pertama disimpan &
+    menghentikan penulisan berikutnya."""
+    def __init__(self, sink, q, on_rows=None):
+        super().__init__(daemon=True)
+        self.sink = sink
+        self.q = q
+        self.on_rows = on_rows or (lambda n: None)
+        self.error = None
+        self.written = 0
+
+    def run(self):
+        while True:
+            item = self.q.get()
+            try:
+                if item is _SENTINEL:
+                    return
+                if self.error is not None:
+                    continue            # tetap drain antrian, jangan menulis lagi
+                self.sink.execute(item.insert_sql)
+                if item.done_key is not None:
+                    lo, hi = item.done_key
+                    self.sink.record_done(item.table, lo, hi, item.nrows)
+                self.written += item.nrows
+                self.on_rows(item.nrows)
+            except Exception as e:      # noqa: BLE001
+                self.error = e
+            finally:
+                self.q.task_done()
+
+    def close(self):
+        self.q.put(_SENTINEL)
+        self.join()
