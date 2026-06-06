@@ -174,7 +174,7 @@ disebut; argumen diteruskan apa adanya ke dumper):
 - **Mulai bersih**: `--fresh` (DROP DATABASE tujuan dulu).
 - **Batch**: default `--batch 10000` (kompromi biaya OFFSET vs memori response).
 - Syarat resume benar: data sumber **statis** + `ORDER BY` deterministik
-  (PK/unique → else semua kolom). Hanya berlaku untuk sink MariaDB.
+  (PK → else semua kolom). Hanya berlaku untuk sink MariaDB.
 
 ---
 
@@ -187,7 +187,7 @@ disebut; argumen diteruskan apa adanya ke dumper):
 - Layer security **tidak** menutup: **pola perilaku** (enumerasi
   `information_schema`) dan **isi SQL** — server target tetap mendekripsi &
   melihatnya. "Anonim" relatif terhadap target.
-- Pagination `LIMIT/OFFSET` diurutkan deterministik: by PK/unique bila ada, else
+- Pagination `LIMIT/OFFSET` diurutkan deterministik: by PK bila ada, else
   **semua kolom** (`ORDER BY 1, 2, …, n`) — bukan `ORDER BY 1`. Syarat agar
   OFFSET-resume stabil pada data statis.
 

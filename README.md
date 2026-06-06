@@ -17,7 +17,7 @@ seeder/ --(skema+data acak)--> MariaDB(source) <--query-- service/(/tarik)
 |--------|-----|-------|
 | `seeder/`   | `seed_random.py`, `seed.sql` | Generate skema acak (jumlah tabel/kolom/relasi acak) lengkap dengan PK, UNIQUE, CHECK, FOREIGN KEY, index — lalu seed data acak. |
 | `service/`  | `app.py`, `cert.pem`, `key.pem` | Endpoint `POST /tarik` (FastAPI + uvicorn, HTTPS) yang mengeksekusi SQL ke MariaDB dan membalas JSON. |
-| `dumpster/` | `blind_dump_http.py`, `security.py` | **Dumpster** (`blind_dump_http.py`): hit endpoint + rekonstruksi seluruh DB tanpa tahu skema awal → tulis langsung ke MariaDB tujuan (default) atau file `.sql` (`--out`). **Layer security** (`security.py`): modul terpisah berisi proxy + UA rotation + jitter; dipakai opsional via `--secure`. |
+| `dumpster/` | `blind_dump_http.py`, `security.py` | **Dumpster** (`blind_dump_http.py`): hit endpoint + rekonstruksi seluruh DB tanpa tahu skema awal → tulis langsung ke MariaDB tujuan. Resume otomatis (rerun melanjutkan), Ctrl-C pause, `--fresh` untuk mulai bersih. **Layer security** (`security.py`): modul terpisah berisi proxy + UA rotation + jitter; dipakai opsional via `--secure`. |
 
 Konfigurasi terpusat di **`.env`** (root) — endpoint, kredensial source &
 destination. Lihat `.env.example`. Loader `.env` minimal sudah tertanam di tiap
@@ -33,7 +33,7 @@ Dari root proyek:
 
 ./run_dump.sh               # dump DB_NAME (.env) -> DEST_DB_NAME (.env)
 ./run_dump.sh --list        # intip saja, tanpa nulis
-./run_dump.sh --out a.sql   # output ke file .sql, bukan ke DB
+./run_dump.sh --fresh       # mulai bersih (DROP dest dulu, lalu dump)
 ```
 
 `run_dump.sh` otomatis memastikan service hidup dan memakai `--db` dari `.env`
@@ -55,7 +55,7 @@ python3 app.py                       # butuh cert.pem & key.pem di folder ini
 cd ../dumpster
 python3 blind_dump_http.py --list                 # intip (endpoint dari .env)
 python3 blind_dump_http.py --db seed_random_db     # -> tulis ke DEST_DB_NAME (.env)
-python3 blind_dump_http.py --db seed_random_db --out dump.sql   # atau ke file .sql
+python3 blind_dump_http.py --db seed_random_db --fresh   # mulai bersih (DROP dest dulu)
 ```
 
 ## Catatan komponen
@@ -74,8 +74,8 @@ python3 blind_dump_http.py --db seed_random_db --out dump.sql   # atau ke file .
 
 ### dumpster/
 **`blind_dump_http.py` (dumpster)** — baca DB **hanya** lewat `/tarik`; rekonstruksi literal SQL dari `DATA_TYPE` kolom. Saat remap nama DB, qualifier db sumber di DDL di-strip (seperti mysqldump).
-- **Tujuan tulis:** default = MariaDB destination (`DEST_DB_*` di `.env`), butuh `pymysql`. Beri `--out file.sql` untuk mode file (stdlib saja).
-- Opsi CLI: `--endpoint`/`--url`, `--db`, `--dest-db`, `--list`, `--batch N`, `--no-create`, `--include-system`, `--verify`, `--out`.
+- **Tujuan tulis:** MariaDB destination (`DEST_DB_*` di `.env`), butuh `pymysql`. Resume otomatis; `--fresh` untuk DROP dest sebelum dump.
+- Opsi CLI: `--endpoint`/`--url`, `--db`, `--dest-db`, `--list`, `--batch N`, `--no-create`, `--include-system`, `--verify`, `--fresh`.
 
 **`security.py` (layer security — modul terpisah)** — transport pluggable (urllib+PySocks / **curl_cffi**) + proxy/**Tor** + rotasi UA + jitter. **Opsional**: dumpster jalan tanpa layer ini secara default.
 - Aktifkan: `--secure` (atau otomatis bila `--proxy`/`--tor`/`--impersonate`/`--jitter` diberikan). Paksa nonaktif: `--no-secure`.
@@ -98,6 +98,7 @@ python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db   # JA3 C
 python3 blind_dump_http.py --tor --impersonate chrome124 --endpoint https://target/tarik --db X  # full anon (remote)
 python3 tools/anon_check.py --mode plain         # uji fingerprint; bandingkan:
 TARIK_TOR=true TARIK_IMPERSONATE=chrome124 python3 tools/anon_check.py --mode secure
+```
 
 ## Konfigurasi (.env)
 Semua kredensial & endpoint di `.env` (root, **di-gitignore**). Salin dari

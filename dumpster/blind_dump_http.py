@@ -29,7 +29,6 @@ import os
 import signal
 import ssl
 import sys
-import datetime
 import urllib.request
 import urllib.error
 
@@ -257,7 +256,7 @@ def discover_pk(t, db, table):
 
 
 def order_by_clause(pk_cols, n_cols):
-    """ORDER BY deterministik: pakai PK/unique bila ada, else semua kolom
+    """ORDER BY deterministik: pakai PK bila ada, else semua kolom
     posisional (1..n). Syarat agar OFFSET-resume stabil antar-run."""
     if pk_cols:
         return ", ".join(f"`{c}`" for c in pk_cols)
