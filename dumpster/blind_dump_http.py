@@ -26,6 +26,7 @@ Contoh:
 import argparse
 import json
 import os
+import signal
 import ssl
 import sys
 import datetime
@@ -73,6 +74,27 @@ BINARY_TYPES = {
     "longblob", "bit", "geometry", "point", "linestring", "polygon",
 }
 DATETIME_TYPES = {"datetime", "timestamp"}
+
+
+# ---------------------------------------------------------------------------
+# Pause: Ctrl-C graceful. Handler set flag; loop dump berhenti di sela batch.
+# Ctrl-C kedua -> KeyboardInterrupt (abort; batch in-flight rollback, aman).
+# ---------------------------------------------------------------------------
+_STOP = {"flag": False}
+
+
+class Paused(Exception):
+    pass
+
+
+def install_pause_handler():
+    def handler(signum, frame):
+        if _STOP["flag"]:
+            raise KeyboardInterrupt
+        _STOP["flag"] = True
+        sys.stderr.write("\n[pause] menyelesaikan batch berjalan lalu "
+                         "berhenti... (Ctrl-C lagi = abort)\n")
+    signal.signal(signal.SIGINT, handler)
 
 
 # ---------------------------------------------------------------------------
