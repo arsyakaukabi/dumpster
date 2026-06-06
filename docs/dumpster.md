@@ -42,7 +42,7 @@ Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
 | `--include-system` | ikutkan `mysql`/`sys`/dll | off |
 | `--list` | list saja, tanpa dump | — |
 | `--no-create` | jangan keluarkan DDL `CREATE` | off |
-| `--batch N` | baris per `INSERT`/halaman | 500 |
+| `--batch N` | baris per `INSERT`/halaman | 10000 |
 
 ### Destination (tujuan tulis)
 | Flag | Arti | Default |
@@ -152,10 +152,12 @@ disebut; argumen diteruskan apa adanya ke dumper):
 
 ## 7. Output
 
-- **MariaDB tujuan**: tiap run menulis `SET FOREIGN_KEY_CHECKS=0`,
-  `CREATE DATABASE IF NOT EXISTS <target>`, `USE`, lalu `DROP`+`CREATE`+`INSERT`
-  per objek, ditutup `FOREIGN_KEY_CHECKS=1`. `target` = `--dest-db` atau nama db
-  sumber. **DROP TABLE/VIEW** dijalankan — pastikan db tujuan memang sasaran.
+- **MariaDB tujuan**: koneksi di-set `SET FOREIGN_KEY_CHECKS=0`. Untuk tiap db:
+  `CREATE DATABASE IF NOT EXISTS <target>` + `USE`, lalu per objek
+  `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` (idempotent, **tanpa
+  DROP per objek**) diikuti `INSERT` data. `target` = `--dest-db` atau nama db
+  sumber. Default **resume-safe** (tidak menghapus data lama); `--fresh` =
+  `DROP DATABASE` tujuan dulu untuk mulai dari nol.
 
 ---
 
@@ -185,8 +187,9 @@ disebut; argumen diteruskan apa adanya ke dumper):
 - Layer security **tidak** menutup: **pola perilaku** (enumerasi
   `information_schema`) dan **isi SQL** — server target tetap mendekripsi &
   melihatnya. "Anonim" relatif terhadap target.
-- Pagination `LIMIT/OFFSET` diurutkan by PK (bila ada) agar konsisten; tabel
-  tanpa PK diurutkan `ORDER BY 1`.
+- Pagination `LIMIT/OFFSET` diurutkan deterministik: by PK/unique bila ada, else
+  **semua kolom** (`ORDER BY 1, 2, …, n`) — bukan `ORDER BY 1`. Syarat agar
+  OFFSET-resume stabil pada data statis.
 
 ---
 
