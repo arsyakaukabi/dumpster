@@ -46,6 +46,25 @@ def pad_gen(width):
     return _gen
 
 
+def connect(db=None):
+    return pymysql.connect(
+        host=os.environ.get("DB_HOST", "127.0.0.1"),
+        port=int(os.environ.get("DB_PORT", "3306")),
+        user=os.environ.get("DB_USER", "admin"),
+        password=os.environ.get("DB_PASS", "admin"),
+        database=db, charset="utf8mb4", autocommit=False)
+
+
+def create_schema(cur, db, tables, rng):
+    cur.execute("SET FOREIGN_KEY_CHECKS=0")
+    cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+    cur.execute(f"CREATE DATABASE `{db}` DEFAULT CHARACTER SET utf8mb4")
+    cur.execute(f"USE `{db}`")
+    for t in tables:
+        ddl = S.emit_create_table(t, rng).rstrip().rstrip(";")
+        cur.execute(ddl)
+
+
 def main():
     load_dotenv()
     ap = argparse.ArgumentParser(description="Seeder MariaDB sampai ~target byte")
@@ -71,8 +90,13 @@ def main():
 
     print(f"seed={seed} tables={n_tables} big={[b.name for b in big]} "
           f"target={args.target_bytes/1e6:.0f}MB")
-    # koneksi & sisanya diisi Task A3-A5
-    print("TODO: connect & seed")
+    conn = connect()
+    cur = conn.cursor()
+    create_schema(cur, args.db, tables, rng)
+    conn.commit()
+    print(f"schema dibuat: {n_tables} tabel di `{args.db}`")
+    # insert data diisi Task A4-A5
+    conn.close()
 
 
 if __name__ == "__main__":
