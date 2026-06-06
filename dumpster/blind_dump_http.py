@@ -75,6 +75,7 @@ class ReqLog:
         self.max_resp = max_resp           # 0 = tanpa batas
         self.n = 0
         self.last = None
+        self._lock = threading.Lock()
         self._fh = open(path, "a", encoding="utf-8") if path else None
 
     def _trunc(self, s):
@@ -84,20 +85,21 @@ class ReqLog:
 
     def record(self, method, url, payload, status=None, latency=None,
                response=None, error=None, phase=None):
-        self.n += 1
         if isinstance(payload, bytes):
             payload = payload.decode("utf-8", "replace")
-        rec = {
-            "ts": datetime.datetime.now().isoformat(timespec="milliseconds"),
-            "n": self.n, "method": method, "url": url, "status": status,
-            "latency_s": round(latency, 3) if latency is not None else None,
-            "phase": phase, "payload": payload,
-            "response": self._trunc(response), "error": error,
-        }
-        self.last = rec
-        if self._fh:
-            self._fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            self._fh.flush()
+        with self._lock:
+            self.n += 1
+            rec = {
+                "ts": datetime.datetime.now().isoformat(timespec="milliseconds"),
+                "n": self.n, "method": method, "url": url, "status": status,
+                "latency_s": round(latency, 3) if latency is not None else None,
+                "phase": phase, "payload": payload,
+                "response": self._trunc(response), "error": error,
+            }
+            self.last = rec
+            if self._fh:
+                self._fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self._fh.flush()
 
     def close(self):
         if self._fh:
@@ -266,6 +268,30 @@ def load_progress_module():
 SYSTEM_SCHEMAS = {
     "information_schema", "performance_schema", "mysql", "sys",
 }
+
+BOOKKEEPING_PREFIX = "_dumpster"
+
+
+def is_bookkeeping(table_name):
+    """Tabel state milik dumpster sendiri (checkpoint) — jangan di-discover/dump."""
+    return str(table_name).startswith(BOOKKEEPING_PREFIX)
+
+
+def validate_workers(nworkers, has_remote):
+    """Tegakkan aturan paralel: >1 worker WAJIB transport remote (Tor/proxy).
+    Warn bila >8. SystemExit bila melanggar."""
+    if nworkers <= 1:
+        return None
+    if not has_remote:
+        log("--workers > 1 diblokir tanpa transport remote (Tor/proxy). "
+            "Paralel = banyak request anonim; tanpa Tor/proxy itu burst dari "
+            "satu IP. Pakai --tor/--proxy, atau --workers 1.", "ERR")
+        sys.exit(2)
+    if nworkers > 8:
+        log(f"--workers {nworkers}: beban Tor + DB sumber + jejak {nworkers} "
+            f"exit IP. Pastikan max_connections sumber cukup.", "!")
+    return None
+
 
 # klasifikasi DATA_TYPE (dari information_schema.columns.DATA_TYPE)
 NUMERIC_TYPES = {
@@ -464,7 +490,7 @@ def discover_tables(t, db):
         "FROM information_schema.tables "
         f"WHERE table_schema = {sql_lit(db)} "
         "ORDER BY FIELD(table_type,'BASE TABLE','VIEW'), table_name")
-    res = [(r["n"], r["tt"]) for r in rows]
+    res = [(r["n"], r["tt"]) for r in rows if not is_bookkeeping(r["n"])]
     nbase = sum(1 for _, tt in res if tt != "VIEW")
     log(f"{len(res)} objek: {nbase} tabel, {len(res) - nbase} view", "+", 1)
     return res
@@ -485,6 +511,27 @@ def discover_pk(t, db, table):
         f"WHERE table_schema = {sql_lit(db)} AND table_name = {sql_lit(table)} "
         "AND index_name = 'PRIMARY' ORDER BY seq_in_index")
     return [r["n"] for r in rows]
+
+
+def discover_pk_bounds(t, db, table, pk_col):
+    """MIN/MAX PK numerik di sumber, untuk partisi pk_range. (None, None) bila kosong."""
+    rows = t.query(f"SELECT MIN(`{pk_col}`) AS lo, MAX(`{pk_col}`) AS hi "
+                   f"FROM `{db}`.`{table}`")
+    r = rows[0]
+    return r.get("lo"), r.get("hi")
+
+
+def build_table_meta(t, db, name, src_rows):
+    """Kumpulkan metadata satu tabel untuk parallel.build_plan."""
+    columns = discover_columns(t, db, name)
+    col_types = {c[0]: c[1] for c in columns}
+    pk = discover_pk(t, db, name)
+    meta = {"db": db, "table": name, "pk_cols": pk, "col_types": col_types,
+            "columns": columns, "rows": src_rows, "min_pk": None, "max_pk": None}
+    import parallel as PL
+    if PL.choose_lane(pk, col_types) == "pk_range":
+        meta["min_pk"], meta["max_pk"] = discover_pk_bounds(t, db, name, pk[0])
+    return meta
 
 
 def order_by_clause(pk_cols, n_cols):
@@ -620,6 +667,35 @@ class MariaDBSink:
         self.cur.execute(f"SELECT COUNT(*) FROM `{table}`")
         return int(self.cur.fetchone()[0])
 
+    def ensure_checkpoint(self):
+        """Tabel bookkeeping per-DB tujuan. Dipanggil setelah USE <db>."""
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_done` ("
+            " tbl VARCHAR(255) NOT NULL,"
+            " lo BIGINT NOT NULL,"
+            " hi BIGINT NOT NULL,"
+            " n  BIGINT NOT NULL,"
+            " ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (tbl, lo, hi)) ENGINE=InnoDB")
+
+    def record_done(self, table, lo, hi, n):
+        """Catat satu jendela PK selesai (dipanggil writer SETELAH data commit)."""
+        self.cur.execute(
+            "INSERT IGNORE INTO `_dumpster_done` (tbl, lo, hi, n) "
+            "VALUES (%s, %s, %s, %s)", (table, int(lo), int(hi), int(n)))
+
+    def load_done(self, table):
+        """Set of (lo, hi) jendela yang sudah tercatat untuk satu tabel."""
+        self.cur.execute(
+            "SELECT lo, hi FROM `_dumpster_done` WHERE tbl=%s", (table,))
+        return {(int(lo), int(hi)) for lo, hi in self.cur.fetchall()}
+
+    def max_pk(self, table, pk_col):
+        """MAX(pk) di tujuan untuk resume keyset; None bila kosong."""
+        self.cur.execute(f"SELECT MAX(`{pk_col}`) FROM `{table}`")
+        v = self.cur.fetchone()[0]
+        return v
+
     def finish(self):
         self.cur.close()
         self.conn.close()
@@ -658,7 +734,8 @@ def main():
     # --- layer security (opsional) ---
     sec = ap.add_argument_group("layer security (opsional)")
     sec.add_argument("--secure", action="store_true",
-                     help="aktifkan layer security (modul security.py)")
+                     help="(now default; kept for backward compatibility; "
+                          "security is always on unless --no-secure)")
     sec.add_argument("--no-secure", action="store_true",
                      help="paksa NONAKTIF walau --proxy/--jitter diberikan")
     sec.add_argument("--proxy", default=None,
@@ -733,6 +810,10 @@ def main():
                                   or 100000),
                       help="batas char response yang ditulis ke transcript "
                            "(0 = tanpa batas; hati-hati ukuran file)")
+    diag.add_argument("--workers", type=int,
+                      default=int(os.environ.get("TARIK_WORKERS", "1") or 1),
+                      help="jumlah worker paralel untuk fase dump (default 1). "
+                           ">1 wajib Tor/proxy.")
     args = ap.parse_args()
 
     # resolusi endpoint
@@ -743,13 +824,9 @@ def main():
         endpoint = "https://localhost:8000/tarik"
 
     # --- tentukan apakah layer security dipakai ---
-    use_secure = (args.secure or bool(args.proxy) or bool(args.jitter)
-                  or args.no_rotate_ua or args.anon_selftest
-                  or args.anon_selftest_live or args.tor
-                  or bool(args.impersonate) or args.rotate_every > 0
-                  or args.opsec_strict)
-    if args.no_secure:
-        use_secure = False
+    # Security ON by default (opt-out --no-secure). Paralel & target sungguhan
+    # mengandalkan ini; matikan eksplisit hanya untuk server lokal sendiri.
+    use_secure = not args.no_secure
 
     security = None
     if use_secure:
@@ -831,6 +908,11 @@ def main():
             sys.exit(2)
         if not ok:
             log("Anonimitas gagal tapi --force diberikan; lanjut.", "!")
+
+    _REAL_IP = None
+    validate_workers(args.workers, has_remote=bool(security and security.proxy_url))
+    if use_secure and args.workers > 1:
+        _REAL_IP = seclayer.capture_real_ip()
 
     sink = None
     LIVE.start()
@@ -935,12 +1017,72 @@ def main():
             progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
-            for i, name in enumerate(base, 1):
-                stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
-                      f"~{src_counts[name]} baris", indent=1)
-                columns = discover_columns(t, db, name)
-                dump_table_data(t, db, name, columns, sink, args.batch,
-                                progress, src_counts[name])
+            import parallel as PL
+            if args.workers <= 1:
+                # --- jalur sekuensial (perilaku lama, tetap dipertahankan) ---
+                for i, name in enumerate(base, 1):
+                    stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
+                          f"~{src_counts[name]} baris", indent=1)
+                    columns = discover_columns(t, db, name)
+                    dump_table_data(t, db, name, columns, sink, args.batch,
+                                    progress, src_counts[name])
+            else:
+                # --- jalur paralel ---
+                stage(f"Dump paralel {len(base)} tabel, {args.workers} worker",
+                      indent=1)
+                sink.ensure_checkpoint()
+                metas = [build_table_meta(t, db, name, src_counts[name])
+                         for name in base]
+                plan = PL.build_plan(metas, args.batch)
+                # buang jendela pk_range yang sudah tercatat checkpoint (resume)
+                resumed = []
+                done_cache = {}
+                for task in plan:
+                    if task.lane == "pk_range":
+                        done = done_cache.get(task.table)
+                        if done is None:
+                            done = sink.load_done(task.table)
+                            done_cache[task.table] = done
+                        if (task.lo, task.hi) in done:
+                            continue
+                    resumed.append(task)
+
+                def _make_client(_wid):
+                    sec_w = seclayer.from_env(
+                        proxy=args.proxy, tor=args.tor, tor_proxy=tor_proxy,
+                        impersonate=args.impersonate, jitter=args.jitter,
+                        rotate_ua=not args.no_rotate_ua, seed=args.seed,
+                        debug=args.debug, verify=verify_override,
+                        rotate_every=args.rotate_every, rotate_mode=args.rotate_mode,
+                        opsec_strict=args.opsec_strict, jitter_dist=args.jitter_dist)
+                    if not PL.pretest_worker(sec_w, real_ip=_REAL_IP,
+                                             tries=3, log=log):
+                        raise RuntimeError(
+                            f"worker {_wid}: pretest anonimitas gagal 3x")
+                    return Tarik(endpoint, kunci=args.kunci, verify=args.verify,
+                                 timeout=args.timeout, security=sec_w,
+                                 retries=args.retries, retry_wait=args.retry_wait,
+                                 rotate_on_retry=not args.no_rotate_on_retry)
+
+                # Precompute resume cursors in the main thread (single-threaded here)
+                # so workers never touch the sink (pymysql is not thread-safe).
+                for task in resumed:
+                    if task.lane == "keyset":
+                        task.resume_after = sink.max_pk(task.table, task.pk_col)
+                    elif task.lane == "offset":
+                        task.resume_offset = sink.count_dest(task.table)
+
+                summary = PL.run_parallel(
+                    resumed, make_client=_make_client, sink=sink,
+                    nworkers=args.workers, batch=args.batch,
+                    on_rows=progress.update, stop_flag=_STOP, log=log)
+                if summary["fatal"] is not None:
+                    raise summary["fatal"]
+                if summary["deferred"]:
+                    log(f"{len(summary['deferred'])} tabel ditunda: "
+                        + ", ".join(f"`{n}`" for n in summary["deferred"]), "!", 1)
+                if summary["paused"]:
+                    raise Paused()
             progress.close()
             if deferred:
                 log(f"{len(deferred)} tabel ditunda (COUNT gagal): "

@@ -26,10 +26,17 @@ import time
 import datetime
 import decimal
 
+import anyio
 import pymysql
 import pymysql.cursors
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+
+
+def _read_body_sync(request: Request) -> str:
+    """Body sebagai str di route SINKRON. Middleware (_CachedRequest) sudah
+    membaca body lebih dulu, jadi await di sini aman dijalankan via anyio."""
+    return anyio.from_thread.run(request.body).decode("utf-8", "replace")
 
 
 def load_dotenv():
@@ -161,9 +168,9 @@ async def log_requests(request: Request, call_next):
 
 
 @app.api_route("/inspect", methods=["GET", "POST"])
-async def inspect(request: Request):
+def inspect(request: Request):
     """Echo PERSIS apa yang server terima dari klien (IP + semua header)."""
-    body = (await request.body()).decode("utf-8", "replace")
+    body = _read_body_sync(request)
     return {
         "client_ip": client_ip(request),
         "peer_ip": request.client.host if request.client else None,
@@ -214,10 +221,10 @@ def run_query(sql: str):
 # Routes
 # ---------------------------------------------------------------------------
 @app.post("/tarik")
-async def tarik(request: Request):
+def tarik(request: Request):
     # Baca body mentah & parse JSON sendiri, supaya tidak bergantung pada
     # header Content-Type (curl --data-raw mengirim form-urlencoded).
-    raw = await request.body()
+    raw = _read_body_sync(request).encode("utf-8")
     try:
         body = json.loads(raw or b"{}")
     except json.JSONDecodeError as e:

@@ -299,6 +299,25 @@ curl -s -o /dev/null -w "%{http_code}\n" "https://<acak>.trycloudflare.com/inspe
 
 ---
 
+## 4. Mode paralel (`--workers N`)
+
+Fase dump bisa dijalankan banyak worker paralel. Aturan & jaminan:
+
+- **`--workers > 1` wajib Tor/proxy** (diblokir tanpa transport remote).
+- **Satu identitas per worker**: tiap worker punya circuit/exit/cookie/UA sendiri;
+  dari sisi target terlihat seperti N pengunjung berbeda.
+- **Pretest per worker** (check.torproject.org, ipinfo.io, tls.browserleaks.com)
+  saat spawn; IP asli diambil sekali; gagal 3x → abort.
+- **Tiga jalur otomatis** per tabel: PK numerik → partisi paralel; PK lain →
+  keyset; tanpa PK → OFFSET.
+- **Resume**: checkpoint `_dumpster_done` (tabel PK) + `COUNT`/`MAX(pk)` (lainnya).
+  Aman di-Ctrl-C lalu dijalankan ulang.
+- **Writer tunggal**: semua tulis lewat satu koneksi DB → tak ada race.
+
+Contoh: `TARIK_TOR=true python3 blind_dump_http.py --tor --workers 4 --db namadb --live`
+
+---
+
 ## Ringkas
 
 - **Isi layer**: transport pluggable (`UrllibSession` / `CurlCffiSession`) +
