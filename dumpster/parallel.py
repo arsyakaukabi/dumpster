@@ -148,3 +148,88 @@ class Writer(threading.Thread):
     def close(self):
         self.q.put(_SENTINEL)
         self.join()
+
+
+# ---------------------------------------------------------------------------
+# Per-lane fetch functions
+# ---------------------------------------------------------------------------
+
+def _fmt():
+    import blind_dump_http as D
+    return D
+
+
+def _values_clause(rows, columns):
+    D = _fmt()
+    col_names = [c[0] for c in columns]
+    col_types = {c[0]: c[1] for c in columns}
+    return ",\n".join(
+        "(" + ", ".join(D.fmt_value(r[c], col_types[c]) for c in col_names) + ")"
+        for r in rows)
+
+
+def _col_list(columns):
+    return ", ".join(f"`{c[0]}`" for c in columns)
+
+
+def fetch_pk_range(client, task):
+    """Satu jendela PK -> satu WriteItem (INSERT IGNORE). Generator (0 atau 1)."""
+    cols = _col_list(task.columns)
+    sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
+           f"WHERE `{task.pk_col}` >= {task.lo} AND `{task.pk_col}` < {task.hi} "
+           f"ORDER BY `{task.pk_col}`")
+    rows = client.query(sql)
+    if not rows:
+        # tetap catat jendela kosong sebagai 'done' supaya resume tak mengulang
+        yield WriteItem(task.table, "SELECT 1", 0, (task.lo, task.hi))
+        return
+    vals = _values_clause(rows, task.columns)
+    insert = (f"INSERT IGNORE INTO `{task.table}` ({_col_list(task.columns)}) "
+              f"VALUES\n{vals}")
+    yield WriteItem(task.table, insert, len(rows), (task.lo, task.hi))
+
+
+def fetch_keyset(client, task, sink, batch):
+    """Whole-table keyset sekuensial. Resume dari MAX(pk) tujuan. Generator
+    menghasilkan WriteItem per batch (done_key None -> resume via MAX(pk))."""
+    last = sink.max_pk(task.table, task.pk_col)
+    cols = _col_list(task.columns)
+    while True:
+        cond = "" if last is None else f"WHERE `{task.pk_col}` > {_lit(last)} "
+        sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
+               f"{cond}ORDER BY `{task.pk_col}` LIMIT {batch}")
+        rows = client.query(sql)
+        if not rows:
+            return
+        vals = _values_clause(rows, task.columns)
+        insert = (f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}")
+        yield WriteItem(task.table, insert, len(rows), None)
+        last = rows[-1][task.pk_col]
+
+
+def fetch_offset(client, task, sink, batch):
+    """Whole-table OFFSET sekuensial. Resume dari COUNT(*) tujuan."""
+    from itertools import count
+    D = _fmt()
+    n_cols = len(task.columns)
+    order = D.order_by_clause(None, n_cols)   # no PK -> positional order
+    cols = _col_list(task.columns)
+    done = sink.count_dest(task.table)
+    offset = done
+    for _ in count():
+        sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
+               f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
+        rows = client.query(sql)
+        if not rows:
+            return
+        vals = _values_clause(rows, task.columns)
+        insert = (f"INSERT INTO `{task.table}` ({cols}) VALUES\n{vals}")
+        yield WriteItem(task.table, insert, len(rows), None)
+        offset += len(rows)
+
+
+def _lit(v):
+    import blind_dump_http as D
+    if isinstance(v, (int, float)):
+        return str(v)
+    return D.sql_lit(v)
