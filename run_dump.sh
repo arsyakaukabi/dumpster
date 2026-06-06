@@ -3,8 +3,9 @@
 #
 #   ./run_dump.sh                  # dump DB_NAME (.env) -> DEST_DB_NAME (.env)
 #   ./run_dump.sh --list           # intip saja, tanpa nulis
-#   ./run_dump.sh --out hasil.sql  # output ke file .sql, bukan ke DB
 #   ./run_dump.sh --db lain --dest-db tujuan_lain   # override
+#   ./run_dump.sh --fresh           # mulai bersih (DROP dest) — bukan resume
+#   ./run_dump.sh                   # default = resume bila dest sudah ada sebagian
 #
 # Argumen apa pun diteruskan ke blind_dump_http.py. Kalau tak ada --db/--list,
 # otomatis pakai --db dari DB_NAME (.env).

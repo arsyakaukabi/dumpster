@@ -1,8 +1,8 @@
 # Dumpster — `dumpster/blind_dump_http.py`
 
 Blind dumper: rekonstruksi **seluruh database** dari nol (tak tahu skema apa pun),
-**hanya** lewat endpoint `/tarik`, lalu tulis ke **MariaDB tujuan** (default) atau
-**file `.sql`**. Bisa jalan **tanpa** maupun **dengan** layer security.
+**hanya** lewat endpoint `/tarik`, lalu tulis ke **MariaDB tujuan**. Bisa jalan
+**tanpa** maupun **dengan** layer security.
 
 > Layer security didokumentasikan terpisah: [security-layer.md](security-layer.md).
 > Dokumen ini fokus ke dumpster & cara pakainya.
@@ -22,7 +22,7 @@ Blind dumper: rekonstruksi **seluruh database** dari nol (tak tahu skema apa pun
 3. **Data**: `SELECT … LIMIT/OFFSET` per batch. Endpoint mengembalikan JSON
    (tipe sudah di-convert: datetime→ISO, Decimal→number, biner→`0x…`hex), jadi
    literal SQL **direkonstruksi** dari `DATA_TYPE` kolom.
-4. **Tulis** ke sink: MariaDB tujuan (default) atau file `.sql`.
+4. **Tulis** ke sink: MariaDB tujuan.
 
 Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
 `curl_cffi`/`python3-socks` hanya bila layer security dipakai.
@@ -47,9 +47,8 @@ Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
 ### Destination (tujuan tulis)
 | Flag | Arti | Default |
 |------|------|---------|
-| *(tanpa `--out`)* | tulis ke **MariaDB** `DEST_DB_*` | (default) |
-| `--out FILE.sql` | tulis ke file `.sql` (`-` = stdout) | — |
 | `--dest-db NAMA` | nama db tujuan (remap) | `DEST_DB_NAME` |
+| `--fresh` | DROP DATABASE tujuan dulu (mulai bersih, bukan resume) | off (resume) |
 
 ### Security (opsional) — lihat [security-layer.md](security-layer.md)
 `--secure`, `--no-secure`, `--tor`, `--tor-port N`, `--impersonate chrome124`,
@@ -84,15 +83,14 @@ python3 blind_dump_http.py --list
 # dump satu db -> tulis LANGSUNG ke MariaDB tujuan (DEST_DB_* di .env)
 python3 blind_dump_http.py --db seed_random_db
 
-# dump -> file .sql (bukan ke DB)
-python3 blind_dump_http.py --db seed_random_db --out dump.sql
-python3 blind_dump_http.py --db seed_random_db --out -        # ke stdout
+# mulai bersih (DROP dest dulu, bukan resume)
+python3 blind_dump_http.py --db seed_random_db --fresh
 
 # dump semua database non-sistem
 python3 blind_dump_http.py
 
 # remap nama db tujuan, naikkan batch, skip DDL
-python3 blind_dump_http.py --db seed_random_db --dest-db salinan --batch 2000 --no-create
+python3 blind_dump_http.py --db seed_random_db --dest-db salinan --batch 20000 --no-create
 ```
 
 Baris status saat dump menampilkan `Security : tidak (langsung)`.
@@ -144,9 +142,9 @@ Dari root proyek (memastikan service hidup + memakai `--db` dari `.env` bila tak
 disebut; argumen diteruskan apa adanya ke dumper):
 
 ```bash
-./run_dump.sh                       # tanpa security -> MariaDB tujuan
+./run_dump.sh                       # tanpa security -> MariaDB tujuan (resume-safe)
 ./run_dump.sh --list                # intip
-./run_dump.sh --out a.sql           # ke file
+./run_dump.sh --fresh               # mulai bersih (DROP dest)
 ./run_dump.sh --impersonate chrome124   # dengan security
 ```
 
@@ -154,18 +152,34 @@ disebut; argumen diteruskan apa adanya ke dumper):
 
 ## 7. Output
 
-- **MariaDB tujuan (default)**: tiap run menulis `SET FOREIGN_KEY_CHECKS=0`,
+- **MariaDB tujuan**: tiap run menulis `SET FOREIGN_KEY_CHECKS=0`,
   `CREATE DATABASE IF NOT EXISTS <target>`, `USE`, lalu `DROP`+`CREATE`+`INSERT`
   per objek, ditutup `FOREIGN_KEY_CHECKS=1`. `target` = `--dest-db` atau nama db
   sumber. **DROP TABLE/VIEW** dijalankan — pastikan db tujuan memang sasaran.
-- **File `.sql` (`--out`)**: dump portabel berisi header + DDL + `INSERT`.
+
+---
+
+## 7b. Progress, resume & pause (sink MariaDB)
+
+- **Progress**: bar per-tabel + overall (rows, %, rows/s, ETA) ke stderr; saat
+  non-TTY (background/log/pipe) otomatis jadi baris berkala.
+- **Resume**: offset lanjut diturunkan dari `COUNT(*)` dest — tabel dilewati bila
+  `COUNT dest == COUNT sumber`. Jalankan ulang perintah yang sama untuk lanjut.
+  Tanpa file checkpoint; aman dari baris dobel (tiap batch = 1 INSERT atomik).
+- **Pause**: Ctrl-C → selesaikan batch berjalan lalu berhenti (exit 130); rerun =
+  lanjut. Ctrl-C kedua = abort segera (batch in-flight, resume tetap aman karena
+  offset diturunkan dari COUNT(*) dest).
+- **Mulai bersih**: `--fresh` (DROP DATABASE tujuan dulu).
+- **Batch**: default `--batch 10000` (kompromi biaya OFFSET vs memori response).
+- Syarat resume benar: data sumber **statis** + `ORDER BY` deterministik
+  (PK/unique → else semua kolom). Hanya berlaku untuk sink MariaDB.
 
 ---
 
 ## 8. Catatan & batasan
 
-- Verifikasi hasil (round-trip) gampang: restore `.sql`/db tujuan lalu bandingkan
-  `COUNT(*)` atau `BIT_XOR(CRC32(...))` dengan sumber.
+- Verifikasi hasil (round-trip) gampang: bandingkan `COUNT(*)` atau
+  `BIT_XOR(CRC32(...))` antara db sumber dan db tujuan.
 - Ke target **remote**: selalu `--verify` (cert valid) — tanpa itu exit
   node/proxy bisa MITM koneksi "terenkripsi".
 - Layer security **tidak** menutup: **pola perilaku** (enumerasi
