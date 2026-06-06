@@ -189,9 +189,122 @@ TARIK_PROXY=socks5h://127.0.0.1:1080 python3 tools/anon_check.py --mode secure
 
 ---
 
+## 3. Testing via tunnel ke `/inspect` service sendiri (ground truth)
+
+`tools/anon_check.py` (§2) bergantung pada situs pihak ketiga (ipinfo/httpbin/ja3.zone)
+untuk melaporkan apa yang mereka lihat. Alternatif yang lebih kuat: tembak
+**service kamu sendiri** (`service/app.py`) yang punya endpoint `/inspect` —
+endpoint ini meng-echo **persis** apa yang server terima (IP sumber + semua
+header). Itu **ground truth** dari sisi server, bukan laporan pihak ketiga.
+
+Kendalanya: **Tor tidak menjangkau `localhost`**. Supaya exit node bisa balik ke
+service-mu, service harus punya alamat publik sementara → pakai **tunnel**
+(Cloudflare quick tunnel: tanpa akun, URL `*.trycloudflare.com` acak).
+
+> ⚠️ **Bahaya:** tunnel mengekspos **seluruh app** ke publik, termasuk `/tarik`
+> yang **mengeksekusi SQL arbitrer**. Siapa pun yang tahu URL-nya bisa menjalankan
+> SQL apa pun ke DB-mu. Pakai hanya untuk tes singkat, **matikan tunnel segera**
+> setelah selesai, dan jangan pakai DB berisi data nyata.
+
+### 3.1 Prasyarat
+
+- Service jalan: `python3 service/app.py` (HTTPS self-signed di `127.0.0.1:8000`).
+- Tor aktif (`socks5h://127.0.0.1:9050`).
+- `cloudflared` (sekali pasang):
+
+```bash
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/cloudflared \
+  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+chmod +x ~/.local/bin/cloudflared
+```
+
+### 3.2 Start tunnel
+
+Origin pakai cert self-signed → wajib `--no-tls-verify` (ini hanya antara
+cloudflared↔service lokal; sisi klien tetap dapat cert Cloudflare yang valid):
+
+```bash
+cloudflared tunnel --url https://localhost:8000 --no-tls-verify
+# catat URL yang muncul, mis. https://<acak>.trycloudflare.com
+```
+
+### 3.3 Baseline — direct (tanpa Tor)
+
+```bash
+curl -s "https://<acak>.trycloudflare.com/inspect" | python3 -m json.tool
+```
+
+Server akan melihat **IP aslimu**. Catatan: Cloudflare menambah header
+`cf-connecting-ip` dan `x-forwarded-for` berisi IP yang konek ke CF — jadi lewat
+Tor, kedua header itu harusnya berubah jadi IP exit Tor.
+
+### 3.4 Lewat Tor + security layer
+
+```bash
+cd dumpster
+TARIK_TOR=true python3 - <<'PY'
+import json, security
+sec = security.from_env()
+URL = "https://<acak>.trycloudflare.com/inspect"
+status, body = sec.fetch("GET", URL, timeout=40)
+j = json.loads(body)
+print("transport       :", sec.transport_name())
+print("client_ip       :", j["client_ip"])
+print("cf-connecting-ip:", j["headers"].get("cf-connecting-ip"))
+print("x-forwarded-for :", j["headers"].get("x-forwarded-for"))
+print("cf-ipcountry    :", j["headers"].get("cf-ipcountry"))
+print("user-agent      :", j["headers"].get("user-agent"))
+PY
+```
+
+### 3.5 Uji rotasi identitas
+
+`TARIK_ROTATE_EVERY=1` → tiap request = identitas baru (cookie jar bersih + exit
+baru via stream isolation). IP exit harus **berbeda tiap request**:
+
+```bash
+TARIK_TOR=true TARIK_ROTATE_EVERY=1 python3 - <<'PY'
+import json, security
+sec = security.from_env()
+URL = "https://<acak>.trycloudflare.com/inspect"
+for i in range(4):
+    _, body = sec.fetch("GET", URL, timeout=40)
+    print(f"req {i+1}: exit IP = {json.loads(body)['client_ip']}")
+PY
+```
+
+### 3.6 Cara membaca hasil
+
+| Yang dilihat server | Direct (baseline) | Lewat Tor + layer |
+|---|---|---|
+| `client_ip` / `cf-connecting-ip` | IP asli (mis. `103.3.x.x`, `cf-ipcountry: ID`) | IP exit Tor ✓ |
+| `x-forwarded-for` | IP asli | IP exit Tor (tidak bocor IP asli) ✓ |
+| `user-agent` | `curl/8.5.0` | `Chrome/...` dari UA pool ✓ |
+| `cf-ipcountry` | `ID` | `T1` (kode Cloudflare untuk jaringan Tor) |
+| rotasi (`ROTATE_EVERY=1`) | — | tiap request exit IP berbeda ✓ |
+
+**Catatan `cf-ipcountry: T1`:** ini **bukan** kebocoran identitasmu — Cloudflare
+hanya mencocokkan IP exit dengan daftar relay Tor publik. Bila target memblok/
+men-CAPTCHA Tor, inilah pemicunya; solusinya bridge/proxy non-Tor, di luar
+jangkauan layer ini.
+
+### 3.7 Tear down (WAJIB)
+
+```bash
+pkill -f 'cloudflared tunnel'
+# verifikasi mati: URL harus balas HTTP 530 (Cloudflare: tunnel down)
+curl -s -o /dev/null -w "%{http_code}\n" "https://<acak>.trycloudflare.com/inspect"
+```
+
+---
+
 ## Ringkas
 
 - **Isi layer**: transport pluggable (`UrllibSession` / `CurlCffiSession`) +
   proxy/Tor + UA/jitter, dikemas di `SecurityLayer`, dikonfigurasi via `TARIK_*`.
 - **Cara test**: `tools/anon_check.py --mode plain|secure` ke ipinfo/httpbin/ja3.zone,
   bandingkan IP, UA, encoding, sec-ch-ua, dan JA3 hash antar mode.
+- **Test ground-truth**: ekspos `service/app.py` via Cloudflare tunnel lalu tembak
+  `/inspect` lewat Tor (§3) — server sendiri yang melaporkan IP & header yang
+  diterima. Matikan tunnel setelah selesai (`/tarik` = SQL arbitrer).

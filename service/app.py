@@ -76,32 +76,88 @@ app = FastAPI(title="Query Endpoint", version="1.0.0")
 
 # ---------------------------------------------------------------------------
 # Observability — untuk MEMVALIDASI layer anonimitas klien.
-# "Apa yang server lihat": IP sumber, User-Agent, header, dan jeda antar req.
-# Aktifkan log per-request dengan env TARIK_REQLOG=1.
+# "Apa yang server lihat" per request: IP sumber ASLI, negara, User-Agent,
+# header bocoran, status, durasi, jeda antar request, dan ringkasan SQL.
+# Log per-request AKTIF secara default (matikan: TARIK_REQLOG=0).
+# Dump penuh header+body (seperti /inspect): TARIK_REQLOG_FULL=1.
 # ---------------------------------------------------------------------------
-REQLOG = os.environ.get("TARIK_REQLOG", "").strip().lower() in (
-    "1", "true", "yes", "on")
+def _env_on(name, default=False):
+    v = os.environ.get(name)
+    return default if v is None else v.strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+REQLOG = _env_on("TARIK_REQLOG", True)
+REQLOG_FULL = _env_on("TARIK_REQLOG_FULL", False)
 _last = {"t": None}
+
+
+def client_ip(request: Request) -> str:
+    """IP klien SEBENARNYA. Di belakang tunnel/proxy (Cloudflare),
+    request.client.host bisa jadi 127.0.0.1; IP asli ada di header CF/XFF."""
+    cf = request.headers.get("cf-connecting-ip")
+    if cf:
+        return cf
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff.strip():
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
+def _body_brief(body: str) -> str:
+    """Cuplikan body untuk log 1-baris; tampilkan field `sql` untuk /tarik."""
+    if not body:
+        return ""
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict) and obj.get("sql"):
+            sql = " ".join(str(obj["sql"]).split())
+            return f' sql="{sql[:80]}{"…" if len(sql) > 80 else ""}"'
+    except (ValueError, TypeError):
+        pass
+    return f" body={len(body)}B"
 
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    if REQLOG:
-        now = time.monotonic()
-        gap = "" if _last["t"] is None else f" gap={now - _last['t']:.3f}s"
-        _last["t"] = now
-        ip = request.client.host if request.client else "?"
-        ua = request.headers.get("user-agent", "-")
-        # header yang dibocorkan proxy HTTP (SOCKS tidak menambah ini)
-        xff = request.headers.get("x-forwarded-for")
-        via = request.headers.get("via")
-        leak = (f" xff={xff}" if xff else "") + (f" via={via}" if via else "")
+    if not REQLOG:
+        return await call_next(request)
+
+    now = time.monotonic()
+    gap = "" if _last["t"] is None else f" gap={now - _last['t']:.3f}s"
+    _last["t"] = now
+
+    # Body aman dibaca di sini: BaseHTTPMiddleware (_CachedRequest) memutar
+    # ulang body ke route lewat wrapped_receive, jadi /tarik tetap menerimanya.
+    body = (await request.body()).decode("utf-8", "replace")
+
+    t0 = time.monotonic()
+    response = await call_next(request)
+    dur_ms = (time.monotonic() - t0) * 1000
+
+    ip = client_ip(request)
+    country = request.headers.get("cf-ipcountry")
+    ua = request.headers.get("user-agent", "-")
+    # header yang dibocorkan proxy HTTP (SOCKS/Tor murni tak menambah ini)
+    xff = request.headers.get("x-forwarded-for")
+    via = request.headers.get("via")
+    leak = (f" xff={xff}" if xff else "") + (f" via={via}" if via else "")
+    geo = f" [{country}]" if country else ""
+
+    sys.stderr.write(
+        f"[REQ] {datetime.datetime.now():%H:%M:%S.%f} "
+        f"{request.method} {request.url.path} -> "
+        f"{response.status_code} {dur_ms:.0f}ms  "
+        f"ip={ip}{geo}{gap} "
+        f'ua="{ua[:60]}"'
+        f"{_body_brief(body)}{leak}\n")
+    if REQLOG_FULL:
         sys.stderr.write(
-            f"[REQ] {datetime.datetime.now():%H:%M:%S.%f} ip={ip} "
-            f"{request.method} {request.url.path}{gap} "
-            f'ua="{ua[:60]}"{leak}\n')
-        sys.stderr.flush()
-    return await call_next(request)
+            "       headers: " + json.dumps(dict(request.headers)) + "\n")
+        if body:
+            sys.stderr.write("       body   : " + body[:500] + "\n")
+    sys.stderr.flush()
+    return response
 
 
 @app.api_route("/inspect", methods=["GET", "POST"])
@@ -109,7 +165,8 @@ async def inspect(request: Request):
     """Echo PERSIS apa yang server terima dari klien (IP + semua header)."""
     body = (await request.body()).decode("utf-8", "replace")
     return {
-        "client_ip": request.client.host if request.client else None,
+        "client_ip": client_ip(request),
+        "peer_ip": request.client.host if request.client else None,
         "method": request.method,
         "headers": dict(request.headers),
         "body": body,
@@ -216,5 +273,8 @@ if __name__ == "__main__":
         app,
         host=os.environ.get("HOST", "127.0.0.1"),
         port=int(os.environ.get("PORT", "8000")),
+        # log [REQ] kita sudah lebih informatif -> matikan access-log uvicorn
+        # yang redundan (hanya menampilkan IP peer 127.0.0.1 di balik tunnel).
+        access_log=not REQLOG,
         **ssl_args,
     )
