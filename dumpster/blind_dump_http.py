@@ -283,36 +283,40 @@ def table_count(t, db, table):
 # ---------------------------------------------------------------------------
 # Dump data (paginasi via LIMIT/OFFSET)
 # ---------------------------------------------------------------------------
-def dump_table_data(t, db, table, columns, sink, batch=500):
+def dump_table_data(t, db, table, columns, sink, batch, progress):
+    """Dump data satu tabel via OFFSET. Resume: offset awal = COUNT(*) dest.
+    Pause: berhenti di sela batch bila _STOP diset (raise Paused)."""
     col_names = [c[0] for c in columns]
     col_types = {c[0]: c[1] for c in columns}
     col_list = ", ".join(f"`{c}`" for c in col_names)
 
     pk = discover_pk(t, db, table)
-    order = ", ".join(f"`{c}`" for c in pk) if pk else "1"
+    order = order_by_clause(pk, len(col_names))
 
-    total = 0
-    offset = 0
-    while True:
+    src_n = table_count(t, db, table)        # COUNT(*) eksak (denominator)
+    done = sink.count_dest(table)            # resume offset (baris sudah di dest)
+    progress.start_table(table, src_n, done)
+    if done >= src_n:
+        progress.finish_table()
+        return
+
+    offset = done
+    while offset < src_n:
+        if _STOP["flag"]:
+            progress.paused()
+            raise Paused()
         rows = t.query(
             f"SELECT {col_list} FROM `{db}`.`{table}` "
             f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
         if not rows:
             break
-
-        values = []
-        for r in rows:
-            vals = ", ".join(fmt_value(r[c], col_types[c]) for c in col_names)
-            values.append(f"({vals})")
-
+        values = ["(" + ", ".join(fmt_value(r[c], col_types[c])
+                                  for c in col_names) + ")" for r in rows]
         sink.execute(f"INSERT INTO `{table}` ({col_list}) VALUES\n"
                      + ",\n".join(values))
-
-        total += len(rows)
         offset += len(rows)
-        if len(rows) < batch:
-            break
-    return total
+        progress.update(len(rows))
+    progress.finish_table()
 
 
 # ---------------------------------------------------------------------------
