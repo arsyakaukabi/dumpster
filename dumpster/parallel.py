@@ -84,3 +84,10 @@ def build_plan(metas, batch):
             tasks.append(DumpTask(est_rows=m["rows"], **common))
     tasks.sort(key=lambda t: t.est_rows, reverse=True)
     return tasks
+
+
+def remaining_windows(windows, done_set):
+    """Buang jendela yang sudah tercatat di checkpoint. done_set: set of
+    (lo, hi) tuple sebagaimana disimpan _dumpster_done."""
+    done = set(done_set or ())
+    return [w for w in windows if w not in done]

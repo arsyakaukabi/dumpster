@@ -60,3 +60,11 @@ def test_build_plan_lanes_and_order():
     assert {(t.lo, t.hi) for t in big} == {(1, 25001), (25001, 50001),
                                            (50001, 75001), (75001, 100001)}
     assert big[0].pk_col == "id"
+
+
+def test_remaining_windows():
+    wins = [(0, 10), (10, 20), (20, 30)]
+    done = {(10, 20)}
+    assert P.remaining_windows(wins, done) == [(0, 10), (20, 30)]
+    assert P.remaining_windows(wins, set()) == wins
+    assert P.remaining_windows(wins, {(0, 10), (10, 20), (20, 30)}) == []
