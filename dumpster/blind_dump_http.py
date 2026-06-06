@@ -24,11 +24,13 @@ Contoh:
 """
 
 import argparse
+import datetime
 import json
 import os
 import signal
 import ssl
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -44,6 +46,8 @@ _STAGE = {"desc": "inisialisasi"}
 
 
 def log(msg, level="*", indent=0):
+    if LIVE is not None:
+        LIVE.clear_line()          # bersihkan baris heartbeat dulu biar rapi
     el = time.monotonic() - _T0
     sys.stderr.write(f"[{el:6.1f}s][{level}] {'  ' * indent}{msg}\n")
     sys.stderr.flush()
@@ -53,6 +57,178 @@ def stage(desc, indent=0):
     """Tandai posisi kerja saat ini (untuk konteks error) lalu umumkan."""
     _STAGE["desc"] = desc
     log(desc + " ...", "*", indent)
+
+
+def sql_brief(sql, n=64):
+    s = " ".join(str(sql).split())
+    return s[:n] + ("…" if len(s) > n else "")
+
+
+# ---------------------------------------------------------------------------
+# ReqLog — transcript SEMUA request/response ke file (JSONL, realtime, flush
+# tiap baris). Menyimpan juga exchange TERAKHIR untuk ditampilkan saat gagal.
+# Tidak menafsirkan apa pun — hanya merekam fakta mentah.
+# ---------------------------------------------------------------------------
+class ReqLog:
+    def __init__(self, path=None, max_resp=100_000):
+        self.path = path
+        self.max_resp = max_resp           # 0 = tanpa batas
+        self.n = 0
+        self.last = None
+        self._fh = open(path, "a", encoding="utf-8") if path else None
+
+    def _trunc(self, s):
+        if s is None or not self.max_resp or len(s) <= self.max_resp:
+            return s
+        return s[:self.max_resp] + f"…<+{len(s) - self.max_resp} char dipotong>"
+
+    def record(self, method, url, payload, status=None, latency=None,
+               response=None, error=None, phase=None):
+        self.n += 1
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", "replace")
+        rec = {
+            "ts": datetime.datetime.now().isoformat(timespec="milliseconds"),
+            "n": self.n, "method": method, "url": url, "status": status,
+            "latency_s": round(latency, 3) if latency is not None else None,
+            "phase": phase, "payload": payload,
+            "response": self._trunc(response), "error": error,
+        }
+        self.last = rec
+        if self._fh:
+            self._fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            self._fh.flush()
+
+    def close(self):
+        if self._fh:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+
+
+REQLOG = ReqLog()   # diganti di main() bila transcript aktif
+
+
+def dump_last_exchange():
+    """Cetak exchange endpoint TERAKHIR apa adanya: payload, response,
+    metadata (status/latency/fase). Tanpa tafsiran."""
+    rec = REQLOG.last
+    if not rec:
+        log("(belum ada request ke endpoint)", "ERR")
+        return
+    stat = rec["status"] if rec["status"] is not None else "(TAK ADA RESPONS)"
+    log(f"--- exchange endpoint terakhir (#{rec['n']}) ---", "ERR")
+    log(f"url     : {rec['url']}", "ERR")
+    log(f"status  : {stat} | latency: {rec['latency_s']}s | fase: {rec['phase']}",
+        "ERR")
+    log(f"payload : {rec['payload']}", "ERR")
+    if rec["error"]:
+        log(f"error   : {rec['error']}", "ERR")
+    resp = rec["response"]
+    if resp is None:
+        log("response: (tidak ada — request gagal sebelum dapat jawaban)", "ERR")
+    else:
+        shown = resp if len(resp) <= 600 else (
+            resp[:600] + f"…<+{len(resp) - 600} char; lengkap di transcript>")
+        log(f"response: {shown}", "ERR")
+
+
+# ---------------------------------------------------------------------------
+# Live monitor — heartbeat 1 baris yang menunjukkan: sedang di SISI KITA (LOKAL)
+# atau MENUNGGU ENDPOINT (NET), berapa lama, dan total request. Daemon thread.
+# Selalu menghitung request (walau tampilan --live off) untuk ringkasan akhir.
+# ---------------------------------------------------------------------------
+class Live:
+    def __init__(self, enabled=False):
+        self.enabled = enabled
+        self.phase = "LOKAL"
+        self.op = "inisialisasi"
+        self.req_count = 0
+        self.net_total = 0.0
+        self.local_total = 0.0
+        self._t0 = time.monotonic()
+        self._op_start = self._t0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._last_len = 0
+
+    def start(self):
+        if self.enabled and self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=1.5)
+        self.flush()
+        self.clear_line()
+
+    def _accumulate(self, now):
+        dt = now - self._op_start
+        if self.phase == "NET":
+            self.net_total += dt
+        else:
+            self.local_total += dt
+        self._op_start = now
+
+    def _set(self, phase, op):
+        with self._lock:
+            self._accumulate(time.monotonic())
+            self.phase = phase
+            self.op = op
+
+    def flush(self):
+        with self._lock:
+            self._accumulate(time.monotonic())
+
+    def begin_net(self, op):
+        with self._lock:
+            self.req_count += 1
+        self._set("NET", op)
+
+    def end_net(self):
+        self._set("LOKAL", "memproses hasil")
+
+    def set_local(self, op):
+        self._set("LOKAL", op)
+
+    def _render(self):
+        with self._lock:
+            el = time.monotonic() - self._t0
+            opdt = time.monotonic() - self._op_start
+            tag = ("\u23f3 MENUNGGU ENDPOINT" if self.phase == "NET"
+                   else "\u2699 SISI KITA")
+            return (f"[live {el:5.0f}s] {tag} {opdt:4.1f}s | {self.op} "
+                    f"| req#{self.req_count} "
+                    f"net~{self.net_total:.0f}s lokal~{self.local_total:.0f}s")
+
+    def _run(self):
+        while not self._stop.wait(1.0):
+            self._paint(self._render())
+
+    def _paint(self, line):
+        if not self.enabled:
+            return
+        with self._lock:
+            pad = max(0, self._last_len - len(line))
+            sys.stderr.write("\r" + line + " " * pad)
+            sys.stderr.flush()
+            self._last_len = len(line)
+
+    def clear_line(self):
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._last_len:
+                sys.stderr.write("\r" + " " * self._last_len + "\r")
+                sys.stderr.flush()
+                self._last_len = 0
+
+
+LIVE = Live(enabled=False)   # diganti di main() sesuai flag --live
 
 
 def load_dotenv():
@@ -142,52 +318,85 @@ def plain_opener(verify=True):
 
 class Tarik:
     def __init__(self, endpoint, kunci="direct", verify=True, timeout=60,
-                 security=None):
+                 security=None, retries=2, retry_wait=3.0, rotate_on_retry=True):
         self.url = endpoint
         self.kunci = kunci
         self.timeout = timeout
         self.security = security
+        self.retries = max(0, int(retries))     # jumlah percobaan ULANG
+        self.retry_wait = float(retry_wait)      # backoff dasar (×nomor percobaan)
+        self.rotate_on_retry = rotate_on_retry
         # Mode secure: SecurityLayer.fetch() mengelola sesinya sendiri (rotasi
-        # identitas, cookie jar bersih, OPSEC lint, jitter) — tak ada lagi
-        # session manual di sini. verify mode secure dipegang SecurityLayer
-        # (TARIK_VERIFY). Mode polos: opener langsung.
+        # identitas, cookie jar bersih, OPSEC lint, jitter). Mode polos: opener.
         if not security:
             self.opener = plain_opener(verify)
 
+    def _send(self, payload, headers):
+        """Satu kali kirim. Return (status, text) bila DAPAT respons (termasuk
+        4xx/5xx). Melempar exception bila tak ada respons (timeout/koneksi)."""
+        if self.security:
+            return self.security.fetch(
+                "POST", self.url, data=payload, headers=headers,
+                timeout=self.timeout)
+        req = urllib.request.Request(
+            self.url, data=payload, headers=headers, method="POST")
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                return (getattr(resp, "status", 200),
+                        resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
     def query(self, sql):
-        """Kirim SQL, kembalikan hasil JSON (list untuk SELECT)."""
+        """Kirim SQL, kembalikan hasil JSON. Retry HANYA untuk kegagalan
+        transient (tak ada respons: timeout/koneksi) — dgn backoff + ganti
+        circuit. HTTP 4xx/5xx = jawaban nyata server, TIDAK di-retry."""
         payload = json.dumps({"kunci": self.kunci, "sql": sql}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
 
-        if self.security:
-            # fetch() menangani: rotasi identitas (TARIK_ROTATE_EVERY) +
-            # stream isolation + OPSEC lint + jitter, lalu mengirim request.
-            # Tak ada lagi wait()/headers()/count manual di sini.
-            status, text = self.security.fetch(
-                "POST", self.url, data=payload, headers=headers,
-                timeout=self.timeout)
-        else:
-            # --- tanpa security: urllib langsung ---
-            req = urllib.request.Request(
-                self.url, data=payload, headers=headers, method="POST")
+        attempt = 0
+        while True:
+            attempt += 1
+            LIVE.begin_net(sql_brief(sql))
+            t0 = time.monotonic()
             try:
-                with self.opener.open(req, timeout=self.timeout) as resp:
-                    status, text = (getattr(resp, "status", 200),
-                                    resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as e:
-                status, text = e.code, e.read().decode("utf-8", "replace")
+                status, text = self._send(payload, headers)
+            except Exception as e:  # noqa: BLE001 — tak ada respons
+                lat = time.monotonic() - t0
+                REQLOG.record("POST", self.url, payload, status=None,
+                              latency=lat, response=None,
+                              error=f"{type(e).__name__}: {e}", phase="NET")
+                if attempt > self.retries:
+                    raise
+                wait = self.retry_wait * attempt
+                log(f"request gagal (percobaan {attempt}/{self.retries + 1}): "
+                    f"{type(e).__name__}: {e}", "!")
+                if self.security and self.rotate_on_retry:
+                    try:
+                        self.security.new_identity()
+                        log("ganti circuit/identitas untuk percobaan ulang", "*")
+                    except Exception:  # noqa: BLE001
+                        pass
+                LIVE.set_local(f"backoff {wait:.0f}s sebelum retry")
+                log(f"tunggu {wait:.0f}s lalu coba lagi...", "*")
+                time.sleep(wait)
+                continue
 
-        if status >= 400:
-            try:
-                detail = json.loads(text).get("detail", text)
-            except Exception:
-                detail = text
-            detail = str(detail)
-            if len(detail) > 800:
-                detail = detail[:800] + f"… (+{len(detail) - 800} char dipotong)"
-            raise RuntimeError(f"endpoint error [HTTP {status}] pada SQL:\n"
-                               f"  {sql}\n  -> {detail}")
-        return json.loads(text)
+            lat = time.monotonic() - t0
+            LIVE.end_net()
+            REQLOG.record("POST", self.url, payload, status=status,
+                          latency=lat, response=text, error=None, phase="LOKAL")
+            if status >= 400:
+                try:
+                    detail = json.loads(text).get("detail", text)
+                except Exception:
+                    detail = text
+                detail = str(detail)
+                if len(detail) > 800:
+                    detail = detail[:800] + f"… (+{len(detail) - 800} char dipotong)"
+                raise RuntimeError(f"endpoint error [HTTP {status}] pada SQL:\n"
+                                   f"  {sql}\n  -> {detail}")
+            return json.loads(text)
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +570,33 @@ def idempotent_ddl(ddl, is_view):
     return ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
 
 
+def create_views_with_retry(sink, ddl):
+    """Buat view dgn ULANG-COBA sampai tak ada kemajuan, menyelesaikan
+    dependensi antar-view tanpa parsing SQL. `ddl`: dict {nama_view: ddl_string}.
+    Return (created_list, failed_dict). failed_dict kosong bila semua berhasil;
+    bila buntu (tak ada kemajuan di satu putaran), berisi {nama: error_terakhir}."""
+    pending = list(ddl.keys())
+    created = []
+    rnd = 0
+    while pending:
+        rnd += 1
+        _STAGE["desc"] = f"buat view (putaran {rnd})"
+        still, last_err = [], {}
+        for name in pending:
+            try:
+                sink.execute(ddl[name])
+                created.append(name)
+            except Exception as e:  # noqa: BLE001
+                still.append(name)
+                last_err[name] = e
+        log(f"putaran {rnd}: {len(pending) - len(still)} view dibuat, "
+            f"{len(still)} tertunda", "+", 2)
+        if len(still) == len(pending):
+            return created, last_err          # buntu: tak ada kemajuan
+        pending = still
+    return created, {}
+
+
 class MariaDBSink:
     """Tulis dump LANGSUNG ke MariaDB tujuan, resume-safe."""
     def __init__(self, conf):
@@ -463,6 +699,40 @@ def main():
     sec.add_argument("--jitter-dist", choices=("uniform", "exp"),
                      default=os.environ.get("TARIK_JITTER_DIST", "uniform"),
                      help="distribusi jitter (exp lebih menyerupai manusia)")
+    sec.add_argument("--no-pretest", action="store_true",
+                     help="lewati pretest anonimitas sebelum dump (tidak "
+                          "disarankan saat pakai security)")
+    sec.add_argument("--force", action="store_true",
+                     help="lanjutkan dump walau pretest anonimitas GAGAL")
+    # --- tampilan / diagnostik ---
+    diag = ap.add_argument_group("tampilan & diagnostik")
+    diag.add_argument("--live", action="store_true",
+                      help="tampilkan status live 1-baris: fase (SISI KITA / "
+                           "MENUNGGU ENDPOINT), durasi, jumlah request")
+    diag.add_argument("--timeout", type=int,
+                      default=int(os.environ.get("TARIK_TIMEOUT", "60") or 60),
+                      help="timeout per-request ke endpoint, detik (default 60)")
+    diag.add_argument("--retries", type=int,
+                      default=int(os.environ.get("TARIK_RETRIES", "2") or 2),
+                      help="jumlah percobaan ULANG saat request gagal transient "
+                           "(timeout/koneksi); HTTP 4xx/5xx tidak di-retry "
+                           "(default 2)")
+    diag.add_argument("--retry-wait", type=float,
+                      default=float(os.environ.get("TARIK_RETRY_WAIT", "3") or 3),
+                      help="backoff dasar antar percobaan, detik (×nomor "
+                           "percobaan; default 3)")
+    diag.add_argument("--no-rotate-on-retry", action="store_true",
+                      help="jangan ganti circuit/identitas Tor antar percobaan")
+    diag.add_argument("--log-file", default=os.environ.get("TARIK_LOG_FILE"),
+                      help="file transcript request/response (JSONL, realtime). "
+                           "Default: auto dump_http_<timestamp>.jsonl")
+    diag.add_argument("--no-log-file", action="store_true",
+                      help="matikan transcript ke file")
+    diag.add_argument("--log-max-resp", type=int,
+                      default=int(os.environ.get("TARIK_LOG_MAX_RESP", "100000")
+                                  or 100000),
+                      help="batas char response yang ditulis ke transcript "
+                           "(0 = tanpa batas; hati-hati ukuran file)")
     args = ap.parse_args()
 
     # resolusi endpoint
@@ -503,10 +773,22 @@ def main():
         print(security.selftest_text(endpoint))
         return
     if args.anon_selftest_live:
-        print(security.selftest_live())
-        return
+        text, ok = security.selftest_live()
+        print(text)
+        sys.exit(0 if ok else 1)
 
-    t = Tarik(endpoint, kunci=args.kunci, verify=args.verify, security=security)
+    global LIVE, REQLOG
+    LIVE = Live(enabled=args.live)
+    if args.no_log_file:
+        REQLOG = ReqLog(None, max_resp=args.log_max_resp)
+    else:
+        log_path = args.log_file or time.strftime("dump_http_%Y%m%d_%H%M%S.jsonl")
+        REQLOG = ReqLog(log_path, max_resp=args.log_max_resp)
+
+    t = Tarik(endpoint, kunci=args.kunci, verify=args.verify,
+              timeout=args.timeout, security=security,
+              retries=args.retries, retry_wait=args.retry_wait,
+              rotate_on_retry=not args.no_rotate_on_retry)
 
     if security:
         bits = ["Tor" if getattr(security, "is_tor", False)
@@ -518,10 +800,40 @@ def main():
         sec_desc = "AKTIF (" + ", ".join(bits) + ")"
     else:
         sec_desc = "tidak (koneksi langsung)"
-    log(f"Source  : {endpoint}")
-    log(f"Security: {sec_desc}")
+    log(f"Source    : {endpoint}")
+    log(f"Security  : {sec_desc}")
+    log(f"Timeout   : {args.timeout}s/request")
+    if REQLOG.path:
+        log(f"Transcript: {REQLOG.path} (realtime; `tail -f` untuk pantau)")
+
+    # --- PRETEST anonimitas: tembak situs cek SEBELUM menyentuh endpoint asli,
+    #     supaya kalau anonimitas bocor kita berhenti sebelum membocorkan diri.
+    if security and not args.no_pretest:
+        stage("Pretest anonimitas (check.torproject.org, ipinfo.io, "
+              "tls.browserleaks.com)")
+        try:
+            text, ok = security.selftest_live()
+        except Exception as e:  # noqa: BLE001
+            log(f"pretest gagal: {type(e).__name__}: {e}", "ERR")
+            if not args.force:
+                log("berhenti (pakai --force untuk lanjut, --no-pretest untuk "
+                    "lewati pretest).", "ERR")
+                REQLOG.close()
+                sys.exit(1)
+            text, ok = "(pretest error, dilewati karena --force)", False
+        for ln in text.splitlines():
+            log(ln, "+", indent=1)
+        if not ok and not args.force:
+            log("Anonimitas BELUM aman — dump dibatalkan agar kamu tak "
+                "membocorkan diri. Perbaiki, atau pakai --force bila sengaja.",
+                "ERR")
+            REQLOG.close()
+            sys.exit(2)
+        if not ok:
+            log("Anonimitas gagal tapi --force diberikan; lanjut.", "!")
 
     sink = None
+    LIVE.start()
     try:
         if args.db:
             dbs = [args.db]
@@ -569,25 +881,57 @@ def main():
 
             tables = discover_tables(t, db)
             base = [name for name, ttype in tables if ttype != "VIEW"]
+            views = [name for name, ttype in tables if ttype == "VIEW"]
 
-            # pass 1: pastikan schema ada (idempotent) supaya count_dest aman
+            # pass 1: schema (idempotent) supaya count_dest aman.
             if not args.no_create:
-                stage(f"Buat schema {len(tables)} objek di `{target}` "
-                      f"(idempotent)", indent=1)
-                for name, ttype in tables:
-                    is_view = (ttype == "VIEW")
-                    _STAGE["desc"] = (f"buat schema {'view' if is_view else 'tabel'}"
-                                      f" `{name}`")
+                # 1a) tabel dulu (FK checks sudah off di sink).
+                stage(f"Buat {len(base)} tabel di `{target}`", indent=1)
+                for name in base:
+                    _STAGE["desc"] = f"buat tabel `{name}`"
                     sink.execute(idempotent_ddl(
-                        get_create(t, db, name, is_view), is_view))
+                        get_create(t, db, name, False), False))
+
+                # 1b) view: ambil semua DDL dulu, lalu ULANG-COBA buat sampai
+                #     tak ada kemajuan. View yg berhasil membuka jalan bagi yg
+                #     bergantung padanya — menyelesaikan urutan dependensi
+                #     antar-view tanpa parsing SQL.
+                if views:
+                    stage(f"Ambil DDL {len(views)} view", indent=1)
+                    ddl = {}
+                    for name in views:
+                        _STAGE["desc"] = f"SHOW CREATE VIEW `{name}`"
+                        ddl[name] = idempotent_ddl(
+                            get_create(t, db, name, True), True)
+
+                    _ok, failed = create_views_with_retry(sink, ddl)
+                    if failed:
+                        log(f"{len(failed)} view tak terselesaikan (dependensi "
+                            f"tak terpenuhi/siklus). Dilewati; data tabel tetap "
+                            f"di-dump. Contoh:", "!", 2)
+                        for name in list(failed)[:5]:
+                            log(f"`{name}`: {failed[name]}", "!", 3)
                 log("schema siap", "+", 1)
 
             stage(f"Hitung baris {len(base)} tabel (sumber & tujuan)", indent=1)
-            src_counts = {n: table_count(t, db, n) for n in base}
+            src_counts, deferred = {}, []
+            for name in base:
+                _STAGE["desc"] = f"COUNT(*) `{name}`"
+                try:
+                    src_counts[name] = table_count(t, db, name)
+                except Exception as e:  # noqa: BLE001
+                    log(f"COUNT(*) `{name}` tetap gagal setelah retry: "
+                        f"{type(e).__name__}: {e}", "!", 2)
+                    log("tabel ini DITUNDA (dilewati run ini, dicoba lagi saat "
+                        "kamu jalankan ulang / resume).", "!", 2)
+                    deferred.append(name)
+            base = [n for n in base if n not in deferred]   # dump yg terhitung
             grand = sum(src_counts.values())
             done0 = sum(sink.count_dest(n) for n in base)
             log(f"sumber={grand} baris, sudah di tujuan={done0}, "
-                f"sisa={grand - done0}", "+", 1)
+                f"sisa={grand - done0}"
+                + (f"; {len(deferred)} tabel ditunda" if deferred else ""),
+                "+", 1)
             progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
@@ -598,36 +942,38 @@ def main():
                 dump_table_data(t, db, name, columns, sink, args.batch,
                                 progress, src_counts[name])
             progress.close()
+            if deferred:
+                log(f"{len(deferred)} tabel ditunda (COUNT gagal): "
+                    + ", ".join(f"`{n}`" for n in deferred[:8])
+                    + (" …" if len(deferred) > 8 else "")
+                    + " — jalankan ulang perintah yang sama untuk lanjut.", "!", 1)
 
         sink.finish()
-        log("SELESAI", "+")
+        LIVE.stop()
+        REQLOG.close()
+        log(f"SELESAI — {LIVE.req_count} request ke endpoint "
+            f"(net ~{LIVE.net_total:.0f}s, sisi kita ~{LIVE.local_total:.0f}s)",
+            "+")
 
     except Paused:
+        LIVE.stop()
+        REQLOG.close()
         if sink:
             sink.finish()
-        log("berhenti; jalankan perintah yang sama untuk lanjut.", "!")
+        log(f"berhenti setelah {LIVE.req_count} request; jalankan perintah "
+            f"yang sama untuk lanjut.", "!")
         sys.exit(130)
-    except RuntimeError as e:
-        # error app-level dari endpoint (HTTP>=400): pesannya sudah memuat
-        # SQL + detail dari server.
-        log(f"GAGAL saat: {_STAGE['desc']}", "ERR")
-        sys.stderr.write(str(e) + "\n")
-        if sink:
-            try:
-                sink.finish()
-            except Exception:
-                pass
-        sys.exit(1)
-    except Exception as e:  # noqa: BLE001 — transport/jaringan/lainnya
+    except Exception as e:  # noqa: BLE001
+        LIVE.stop()
+        # TANPA tafsiran. Cetak exception apa adanya + exchange endpoint
+        # terakhir (payload, response, status/latency/fase). Diagnosis = milikmu.
         log(f"GAGAL saat: {_STAGE['desc']}", "ERR")
         log(f"{type(e).__name__}: {e}", "ERR")
-        msg = str(e).lower()
-        if "refused" in msg or "10061" in msg or "connect" in msg:
-            log("petunjuk: proxy/Tor tampaknya tidak jalan. Cek: "
-                "'ss -tlnp | grep 9050' & 'systemctl status tor'.", "!")
-        elif "certificate" in msg or "ssl" in msg:
-            log("petunjuk: masalah verifikasi TLS. Jika endpoint internal "
-                "ber-cert self-signed, set TARIK_VERIFY=false (sadar risiko).", "!")
+        dump_last_exchange()
+        if REQLOG.path:
+            log(f"transcript lengkap (semua request/response): {REQLOG.path}", "*")
+        log(f"total {LIVE.req_count} request terkirim sebelum gagal.", "*")
+        REQLOG.close()
         if sink:
             try:
                 sink.finish()

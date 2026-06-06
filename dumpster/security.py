@@ -634,76 +634,95 @@ class SecurityLayer:
                          "konsisten dengan fingerprint TLS)")
         return "\n".join(lines)
 
-    # --- self-test NYATA: menembak endpoint, melaporkan apa yg benar terlihat ---
+    # --- self-test NYATA: menembak situs cek, melaporkan apa yg terlihat ---
     def selftest_live(self, reveal_real_ip=True, verify=None):
-        out = ["=== Self-test LIVE (menembak endpoint) ==="]
+        """Tembak situs pengecekan. Return (teks_laporan, ok_bool).
+        ok=False bila: tidak lewat Tor padahal harusnya, atau IP exit == IP asli
+        (anonimitas IP gagal)."""
+        out = ["=== Self-test LIVE (menembak situs cek) ==="]
         sess = self.new_identity(verify)  # identitas segar untuk tes
+        ok = True
 
         def _get(s, url):
+            t0 = time.monotonic()
             try:
                 st, body = s.request("GET", url, headers=self.headers(),
                                      timeout=30)
+                dt = time.monotonic() - t0
                 try:
-                    return st, json.loads(body)
+                    return st, json.loads(body), dt
                 except (ValueError, TypeError):
-                    return st, body
+                    return st, body, dt
             except Exception as e:  # noqa: BLE001
-                return None, f"ERROR: {e}"
+                return None, f"ERROR: {e}", time.monotonic() - t0
 
         # 1) konfirmasi lewat Tor + IP exit
-        st, j = _get(sess, "https://check.torproject.org/api/ip")
+        st, j, dt = _get(sess, "https://check.torproject.org/api/ip")
         exit_ip = None
         if isinstance(j, dict):
             exit_ip = j.get("IP")
             is_tor = j.get("IsTor")
+            if self.is_tor and not is_tor:
+                ok = False
             mark = "OK" if is_tor else "BUKAN TOR (!)"
-            out.append(f"[1] check.torproject.org -> IsTor={is_tor} "
-                       f"IP={exit_ip}  [{mark}]")
+            out.append(f"[1] check.torproject.org ({dt:.1f}s) -> "
+                       f"IsTor={is_tor} IP={exit_ip}  [{mark}]")
         else:
+            if self.is_tor:
+                ok = False
             out.append(f"[1] check.torproject.org -> {j}")
 
-        # 2) IP/ISP/geo terlihat
-        st, j = _get(sess, "https://ipinfo.io/json")
+        # 2) IP/ISP/geo yang terlihat oleh situs
+        st, j, dt = _get(sess, "https://ipinfo.io/json")
         if isinstance(j, dict):
-            out.append(f"[2] ipinfo.io -> ip={j.get('ip')} "
+            out.append(f"[2] ipinfo.io ({dt:.1f}s) -> ip={j.get('ip')} "
                        f"org={j.get('org')} loc={j.get('country')}")
         else:
             out.append(f"[2] ipinfo.io -> {j}")
 
         # 3) bandingkan dgn IP ASLI (hit LANGSUNG -> membongkar IP asli ke
-        #    ipinfo; default on untuk tes, matikan dgn reveal_real_ip=False)
-        if reveal_real_ip:
+        #    ipinfo sekali; matikan dgn reveal_real_ip=False)
+        if reveal_real_ip and self.proxy_url:
             _warn("selftest: menghubungi ipinfo.io TANPA proxy untuk ambil IP "
                   "asli (membongkar IP aslimu ke ipinfo sekali).")
-            st, j = _get(plain_session(verify=True), "https://ipinfo.io/json")
+            st, j, dt = _get(plain_session(verify=True),
+                             "https://ipinfo.io/json")
             if isinstance(j, dict):
                 real = j.get("ip")
-                verdict = ("BERBEDA (bagus)" if real and real != exit_ip
-                           else "SAMA / tak bisa pastikan (!)")
-                out.append(f"[3] IP asli (langsung)={real}  vs exit={exit_ip}  "
+                same = (not real) or (real == exit_ip)
+                if same:
+                    ok = False
+                verdict = "SAMA / tak bisa pastikan (!)" if same else "BERBEDA (bagus)"
+                out.append(f"[3] IP asli (langsung)={real} vs exit={exit_ip} "
                            f"-> {verdict}")
             else:
                 out.append(f"[3] IP asli -> {j}")
+        elif not self.proxy_url:
+            ok = False
+            out.append("[3] TANPA proxy -> situs melihat IP ASLImu (tak anonim)")
         else:
             out.append("[3] (lewati perbandingan IP asli)")
 
-        # 4) fingerprint TLS
-        st, j = _get(sess, "https://tls.browserleaks.com/json")
+        # 4) fingerprint TLS via browserleaks
+        st, j, dt = _get(sess, "https://tls.browserleaks.com/json")
         if isinstance(j, dict):
-            # browserleaks menaruh field di top-level; sebagian endpoint lain
-            # menyarangkannya di "tls" -> dukung keduanya.
-            tls = j.get("tls") if isinstance(j.get("tls"), dict) else j
-            ja3 = tls.get("ja3_hash") or tls.get("ja3")
-            ja4 = tls.get("ja4")
+            ja3 = j.get("ja3_hash") or j.get("ja3")
+            ja3n = j.get("ja3n_hash")
+            ja4 = j.get("ja4")
+            ua = j.get("user_agent", "")
             hint = ("menyerupai browser (impersonate aktif)"
                     if self.impersonate
-                    else "kemungkinan JA3 'python' — mode urllib, mudah dideteksi")
-            out.append(f"[4] tls.browserleaks.com -> ja3={ja3} ja4={ja4}\n"
+                    else "JA3 kemungkinan 'python' (mode urllib) — mudah dideteksi")
+            out.append(f"[4] tls.browserleaks.com ({dt:.1f}s) -> "
+                       f"ja3={ja3} ja3n={ja3n} ja4={ja4}\n"
+                       f"    ua-terlihat={ua[:60]!r}\n"
                        f"    {hint}")
         else:
             out.append(f"[4] tls.browserleaks.com -> {j}")
 
-        return "\n".join(out)
+        out.append("--- verdict: " + ("OK (anonimitas IP aktif)" if ok
+                                       else "GAGAL (lihat tanda ! di atas)"))
+        return "\n".join(out), ok
 
 
 # ---------------------------------------------------------------------------
