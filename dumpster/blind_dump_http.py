@@ -12,8 +12,8 @@ lewat query `information_schema` ke endpoint, lalu tiap tabel di-SELECT dan
 dirakit jadi INSERT. Karena endpoint sudah meng-convert tipe ke JSON, literal
 SQL direkonstruksi memakai DATA_TYPE kolom hasil discovery.
 
-Tujuan tulis: MariaDB destination (DEST_DB_* di .env) — default — atau file
-.sql (--out). Konfigurasi endpoint via .env: TARIK_ENDPOINT/KUNCI/VERIFY.
+Tujuan tulis: MariaDB destination (DEST_DB_* di .env). Konfigurasi endpoint
+via .env: TARIK_ENDPOINT/KUNCI/VERIFY.
 
 Contoh:
     python3 blind_dump_http.py --list                      # tanpa security
@@ -58,6 +58,12 @@ def load_security_module():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import security
     return security
+
+
+def load_progress_module():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import progress
+    return progress
 
 
 SYSTEM_SCHEMAS = {
@@ -381,13 +387,12 @@ def main():
     ap.add_argument("--include-system", action="store_true")
     ap.add_argument("--list", action="store_true", help="list saja, tanpa dump")
     ap.add_argument("--no-create", action="store_true")
-    ap.add_argument("--batch", type=int, default=500)
+    ap.add_argument("--batch", type=int, default=10000)
     # --- destination ---
     ap.add_argument("--dest-db", default=os.environ.get("DEST_DB_NAME"),
                     help="nama database tujuan (override; default dari DEST_DB_NAME)")
-    ap.add_argument("--out", default=None,
-                    help="kalau diisi: tulis ke file .sql ini (mis. '-' utk stdout) "
-                         "alih-alih ke MariaDB tujuan")
+    ap.add_argument("--fresh", action="store_true",
+                    help="DROP DATABASE tujuan dulu (mulai dari 0, bukan resume)")
     # --- layer security (opsional) ---
     sec = ap.add_argument_group("layer security (opsional)")
     sec.add_argument("--secure", action="store_true",
@@ -447,7 +452,6 @@ def main():
 
     t = Tarik(endpoint, kunci=args.kunci, verify=args.verify, security=security)
 
-    # database sumber
     if args.db:
         dbs = [args.db]
     else:
@@ -461,51 +465,51 @@ def main():
                 print(f"   {name:<40} {ttype:<12} rows={cnt}")
         return
 
-    # pilih sink
-    if args.out is not None:
-        sink = FileSink(args.out, endpoint)
-    else:
-        dest_conf = dict(
-            host=os.environ.get("DEST_DB_HOST", "127.0.0.1"),
-            port=int(os.environ.get("DEST_DB_PORT", "3306")),
-            user=os.environ.get("DEST_DB_USER", "admin"),
-            password=os.environ.get("DEST_DB_PASS", "admin"),
-            charset="utf8mb4",
-        )
-        sink = MariaDBSink(dest_conf, endpoint)
-        sys.stderr.write(f"Source     : {endpoint}\n")
-        sys.stderr.write(f"Security   : {'AKTIF' if security else 'tidak (langsung)'}\n")
-        sys.stderr.write(f"Destination: MariaDB {sink.label}"
-                         f"{' db=' + args.dest_db if args.dest_db else ''}\n\n")
+    progmod = load_progress_module()
+    install_pause_handler()
 
-    sink.execute("SET FOREIGN_KEY_CHECKS=0")
+    dest_conf = dict(
+        host=os.environ.get("DEST_DB_HOST", "127.0.0.1"),
+        port=int(os.environ.get("DEST_DB_PORT", "3306")),
+        user=os.environ.get("DEST_DB_USER", "admin"),
+        password=os.environ.get("DEST_DB_PASS", "admin"),
+        charset="utf8mb4",
+    )
+    sink = MariaDBSink(dest_conf)
+    sys.stderr.write(f"Source : {endpoint}\n")
+    sys.stderr.write(f"Security: {'AKTIF' if security else 'tidak (langsung)'}\n")
 
-    for db in dbs:
-        target = args.dest_db or db
-        sink.comment(f"Database: {db} -> {target}")
-        sink.execute(f"CREATE DATABASE IF NOT EXISTS `{target}` "
-                     f"DEFAULT CHARACTER SET utf8mb4")
-        sink.execute(f"USE `{target}`")
+    try:
+        for db in dbs:
+            target = args.dest_db or db
+            sink.ensure_database(target, fresh=args.fresh)
+            sys.stderr.write(f"DB: {db} -> {target}\n")
 
-        tables = discover_tables(t, db)
-        for name, ttype in tables:
-            is_view = (ttype == "VIEW")
-            sink.comment(f"{ttype}: {name}")
-
+            tables = discover_tables(t, db)
+            # pass 1: pastikan schema ada (idempotent) supaya count_dest aman
             if not args.no_create:
-                sink.execute(f"DROP {'VIEW' if is_view else 'TABLE'} "
-                             f"IF EXISTS `{name}`")
-                sink.execute(get_create(t, db, name, is_view))
+                for name, ttype in tables:
+                    is_view = (ttype == "VIEW")
+                    sink.execute(idempotent_ddl(
+                        get_create(t, db, name, is_view), is_view))
 
-            if is_view:
-                continue
+            base = [name for name, ttype in tables if ttype != "VIEW"]
+            src_counts = {n: table_count(t, db, n) for n in base}
+            grand = sum(src_counts.values())
+            done0 = sum(sink.count_dest(n) for n in base)
+            progress = progmod.Progress(grand, done_already=done0)
 
-            columns = discover_columns(t, db, name)
-            n = dump_table_data(t, db, name, columns, sink, args.batch)
-            sys.stderr.write(f"  {db}.{name}: {n} rows\n")
+            # pass 2: dump data
+            for name in base:
+                columns = discover_columns(t, db, name)
+                dump_table_data(t, db, name, columns, sink, args.batch, progress)
+            progress.close()
 
-    sink.execute("SET FOREIGN_KEY_CHECKS=1")
-    sink.finish()
+        sink.finish()
+    except Paused:
+        sink.finish()
+        sys.stderr.write("[berhenti] jalankan perintah yang sama untuk lanjut.\n")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
