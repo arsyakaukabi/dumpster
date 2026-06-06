@@ -25,3 +25,20 @@ def choose_lane(pk_cols, col_types):
         if dt in PK_NUMERIC_TYPES:
             return "pk_range"
     return "keyset"
+
+
+def pk_windows(min_pk, max_pk, batch):
+    """Bagi rentang PK [min_pk, max_pk] jadi jendela half-open [lo, hi) selebar
+    `batch` nilai. hi selalu eksklusif & menutup max_pk. Bounds None -> []."""
+    if min_pk is None or max_pk is None:
+        return []
+    min_pk, max_pk, batch = int(min_pk), int(max_pk), max(1, int(batch))
+    wins = []
+    lo = min_pk
+    while lo <= max_pk:
+        hi = lo + batch
+        if hi > max_pk:
+            hi = max_pk + 1          # tutup nilai terakhir
+        wins.append((lo, hi))
+        lo = hi
+    return wins
