@@ -5,13 +5,27 @@ import parallel as P
 
 
 class FakeSink:
-    def __init__(self):
+    def __init__(self, max_pk_val=None, count_dest_val=0):
         self.executed = []
         self.done = []
+        self._max_pk_val = max_pk_val
+        self._count_dest_val = count_dest_val
+        self.max_pk_calls = []
+        self.count_dest_calls = []
+
     def execute(self, sql):
         self.executed.append(sql)
+
     def record_done(self, table, lo, hi, n):
         self.done.append((table, lo, hi, n))
+
+    def max_pk(self, table, pk_col):
+        self.max_pk_calls.append((table, pk_col))
+        return self._max_pk_val
+
+    def count_dest(self, table):
+        self.count_dest_calls.append(table)
+        return self._count_dest_val
 
 
 def test_writer_writes_then_checkpoints_and_counts():
@@ -58,3 +72,77 @@ def test_fetch_pk_range_builds_bounded_query_and_insert():
     assert it.nrows == 2
     assert "INSERT IGNORE INTO `t`" in it.insert_sql
     assert "'b\\'c'" in it.insert_sql        # quoting via fmt helpers
+
+
+def test_fetch_keyset_resumes_and_advances():
+    """fetch_keyset resumes from max_pk cursor, uses INSERT IGNORE, done_key=None."""
+    cols = [("id", "bigint"), ("val", "varchar")]
+    # First query (id > 100) returns two rows; second query (id > 102) returns empty.
+    client = FakeClient({
+        "WHERE `id` > 100": [{"id": 101, "val": "x"}, {"id": 102, "val": "y"}],
+    })
+    task = P.DumpTask(db="d", table="t", lane="keyset", columns=cols,
+                      est_rows=2, pk_col="id")
+    sink = FakeSink(max_pk_val=100)
+
+    items = list(P.fetch_keyset(client, task, sink, batch=500))
+
+    # max_pk called exactly once to get the resume cursor
+    assert sink.max_pk_calls == [("t", "id")]
+
+    # Exactly one WriteItem produced (second fetch is empty -> stops)
+    assert len(items) == 1
+    it = items[0]
+
+    # First query must contain the resume WHERE clause
+    first_query = client.queries[0]
+    assert "WHERE `id` > 100" in first_query
+    assert "ORDER BY `id`" in first_query
+    assert "LIMIT 500" in first_query
+
+    # Second query must have advanced the cursor to the last row's id (102)
+    assert len(client.queries) == 2
+    second_query = client.queries[1]
+    assert "WHERE `id` > 102" in second_query
+
+    # WriteItem correctness
+    assert it.done_key is None
+    assert it.nrows == 2
+    assert "INSERT IGNORE INTO `t`" in it.insert_sql
+
+
+def test_fetch_offset_resumes_from_count():
+    """fetch_offset resumes from count_dest offset, uses plain INSERT (not IGNORE), done_key=None."""
+    cols = [("a", "int"), ("b", "varchar")]
+    # First query at OFFSET 5 returns two rows; second at OFFSET 7 returns empty.
+    client = FakeClient({
+        "OFFSET 5": [{"a": 10, "b": "p"}, {"a": 11, "b": "q"}],
+    })
+    task = P.DumpTask(db="d", table="t", lane="offset", columns=cols,
+                      est_rows=2)
+    sink = FakeSink(count_dest_val=5)
+
+    items = list(P.fetch_offset(client, task, sink, batch=500))
+
+    # count_dest called exactly once to determine starting offset
+    assert sink.count_dest_calls == ["t"]
+
+    # Exactly one WriteItem produced (second fetch is empty -> stops)
+    assert len(items) == 1
+    it = items[0]
+
+    # First query must include OFFSET 5
+    first_query = client.queries[0]
+    assert "OFFSET 5" in first_query
+    assert "LIMIT 500" in first_query
+
+    # Second query must advance offset by batch rows fetched (5 + 2 = 7)
+    assert len(client.queries) == 2
+    second_query = client.queries[1]
+    assert "OFFSET 7" in second_query
+
+    # WriteItem correctness: plain INSERT, NOT INSERT IGNORE
+    assert it.done_key is None
+    assert it.nrows == 2
+    assert "INSERT INTO `t`" in it.insert_sql
+    assert "INSERT IGNORE" not in it.insert_sql
