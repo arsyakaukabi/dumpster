@@ -84,7 +84,8 @@ DATETIME_TYPES = {"datetime", "timestamp"}
 
 # ---------------------------------------------------------------------------
 # Pause: Ctrl-C graceful. Handler set flag; loop dump berhenti di sela batch.
-# Ctrl-C kedua -> KeyboardInterrupt (abort; batch in-flight rollback, aman).
+# Ctrl-C kedua -> KeyboardInterrupt (abort). autocommit: baris yang sudah
+# commit tetap; resume aman karena offset diturunkan dari COUNT(*) dest.
 # ---------------------------------------------------------------------------
 _STOP = {"flag": False}
 
@@ -289,7 +290,7 @@ def table_count(t, db, table):
 # ---------------------------------------------------------------------------
 # Dump data (paginasi via LIMIT/OFFSET)
 # ---------------------------------------------------------------------------
-def dump_table_data(t, db, table, columns, sink, batch, progress):
+def dump_table_data(t, db, table, columns, sink, batch, progress, src_n=None):
     """Dump data satu tabel via OFFSET. Resume: offset awal = COUNT(*) dest.
     Pause: berhenti di sela batch bila _STOP diset (raise Paused)."""
     col_names = [c[0] for c in columns]
@@ -299,7 +300,8 @@ def dump_table_data(t, db, table, columns, sink, batch, progress):
     pk = discover_pk(t, db, table)
     order = order_by_clause(pk, len(col_names))
 
-    src_n = table_count(t, db, table)        # COUNT(*) eksak (denominator)
+    if src_n is None:
+        src_n = table_count(t, db, table)    # COUNT(*) eksak (denominator)
     done = sink.count_dest(table)            # resume offset (baris sudah di dest)
     progress.start_table(table, src_n, done)
     if done >= src_n:
@@ -479,10 +481,15 @@ def main():
     sys.stderr.write(f"Source : {endpoint}\n")
     sys.stderr.write(f"Security: {'AKTIF' if security else 'tidak (langsung)'}\n")
 
+    if args.dest_db and len(dbs) > 1:
+        sys.stderr.write("WARNING: --dest-db dengan banyak sumber; tabel dari "
+                         "semua db digabung ke satu tujuan (rawan tabrakan nama).\n")
+    ensured = set()
     try:
         for db in dbs:
             target = args.dest_db or db
-            sink.ensure_database(target, fresh=args.fresh)
+            sink.ensure_database(target, fresh=args.fresh and target not in ensured)
+            ensured.add(target)
             sys.stderr.write(f"DB: {db} -> {target}\n")
 
             tables = discover_tables(t, db)
@@ -502,7 +509,8 @@ def main():
             # pass 2: dump data
             for name in base:
                 columns = discover_columns(t, db, name)
-                dump_table_data(t, db, name, columns, sink, args.batch, progress)
+                dump_table_data(t, db, name, columns, sink, args.batch, progress,
+                                src_counts[name])
             progress.close()
 
         sink.finish()
