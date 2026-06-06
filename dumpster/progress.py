@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Progress bar untuk dumpster: bar carriage-return saat TTY, baris berkala
 saat non-TTY (background/log/pipe). Plus formatter murni."""
+import math
 import sys
 import time
 
@@ -15,7 +16,7 @@ def human_count(n):
 
 
 def fmt_eta(seconds):
-    if seconds is None or seconds != seconds or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "?"
     s = int(seconds)
     if s < 60:
@@ -26,6 +27,6 @@ def fmt_eta(seconds):
 
 
 def render_bar(done, total, width=20):
-    frac = 0.0 if total <= 0 else min(1.0, done / total)
+    frac = 0.0 if total <= 0 else max(0.0, min(1.0, done / total))
     fill = int(frac * width)
     return "|" + "#" * fill + " " * (width - fill) + f"| {frac * 100:4.1f}%"
