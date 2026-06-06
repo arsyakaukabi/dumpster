@@ -323,29 +323,31 @@ def emit_create_table(t, rng):
     return "\n".join(lines)
 
 
-def emit_inserts(t, rng, batch=100):
-    cols = t.all_value_columns()
-    col_names = [c.name for c in cols]
-    col_list = ", ".join(f"`{c}`" for c in col_names)
-    gen_map = {c.name: c.gen for c in t.columns}
+def render_row_values(t, rng, i):
+    """Bangun satu baris '(v1, v2, ...)' untuk INSERT memakai generator kolom.
 
-    out = []
-    buf = []
+    `i` = indeks baris GLOBAL (mulai 1). Penting: kolom `code` UNIQUE memakai
+    `i` sebagai seq, jadi `i` harus strictly increasing lintas batch agar unik."""
+    vals = []
+    for c in t.columns:
+        v = c.gen(rng, i)
+        if c.nullable and not c.unique and rng.random() < 0.1:
+            v = "NULL"
+        vals.append(v)
+    for fk in t.fks:
+        if fk["nullable"] and rng.random() < 0.2:
+            vals.append("NULL")
+        else:
+            vals.append(str(rng.randint(1, max(1, fk["ref_rows"]))))
+    return "(" + ", ".join(vals) + ")"
+
+
+def emit_inserts(t, rng, batch=100):
+    col_names = [c.name for c in t.all_value_columns()]
+    col_list = ", ".join(f"`{c}`" for c in col_names)
+    out, buf = [], []
     for i in range(1, t.n_rows + 1):
-        vals = []
-        for c in t.columns:
-            v = c.gen(rng, i)
-            # hormati nullable: kadang NULL
-            if c.nullable and not c.unique and rng.random() < 0.1:
-                v = "NULL"
-            vals.append(v)
-        for fk in t.fks:
-            if fk["nullable"] and rng.random() < 0.2:
-                vals.append("NULL")
-            else:
-                # referensikan id valid di parent (1..ref_rows)
-                vals.append(str(rng.randint(1, max(1, fk["ref_rows"]))))
-        buf.append("(" + ", ".join(vals) + ")")
+        buf.append(render_row_values(t, rng, i))
         if len(buf) >= batch:
             out.append(f"INSERT INTO `{t.name}` ({col_list}) VALUES\n"
                        + ",\n".join(buf) + ";")
