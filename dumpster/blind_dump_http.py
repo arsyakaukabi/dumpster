@@ -296,46 +296,40 @@ def dump_table_data(t, db, table, columns, sink, batch=500):
 # ---------------------------------------------------------------------------
 # Sink — tujuan tulis hasil dump
 # ---------------------------------------------------------------------------
-class FileSink:
-    """Tulis dump sebagai teks .sql (atau stdout)."""
-    def __init__(self, path, source):
-        self.f = sys.stdout if path == "-" else open(path, "w", encoding="utf-8")
-        self.label = path
-        self.f.write("-- Blind dump via endpoint /tarik\n")
-        self.f.write(f"-- Source: {source}\n")
-        self.f.write(f"-- Generated: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n")
-        self.f.write("SET NAMES utf8mb4;\n")
-
-    def comment(self, text):
-        self.f.write(f"\n-- {text}\n")
-
-    def execute(self, sql):
-        self.f.write(sql.rstrip().rstrip(";") + ";\n")
-
-    def finish(self):
-        if self.f is not sys.stdout:
-            self.f.close()
-        sys.stderr.write(f"\nDump selesai -> {self.label}\n")
+def idempotent_ddl(ddl, is_view):
+    """Ubah DDL hasil SHOW CREATE jadi idempotent (resume-safe, tanpa DROP)."""
+    if is_view:
+        return ddl.replace("CREATE ", "CREATE OR REPLACE ", 1)
+    return ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
 
 
 class MariaDBSink:
-    """Tulis dump LANGSUNG ke MariaDB tujuan (pymysql)."""
-    def __init__(self, conf, source):
-        import pymysql  # lazy: hanya dibutuhkan untuk mode tulis-ke-DB
+    """Tulis dump LANGSUNG ke MariaDB tujuan, resume-safe."""
+    def __init__(self, conf):
+        import pymysql
         self.label = f"{conf['user']}@{conf['host']}:{conf['port']}"
         self.conn = pymysql.connect(autocommit=True, **conf)
         self.cur = self.conn.cursor()
-
-    def comment(self, text):
-        pass
+        self.cur.execute("SET FOREIGN_KEY_CHECKS=0")
 
     def execute(self, sql):
         self.cur.execute(sql)
 
+    def ensure_database(self, db, fresh=False):
+        if fresh:
+            self.cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+        self.cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db}` "
+                         f"DEFAULT CHARACTER SET utf8mb4")
+        self.cur.execute(f"USE `{db}`")
+
+    def count_dest(self, table):
+        self.cur.execute(f"SELECT COUNT(*) FROM `{table}`")
+        return int(self.cur.fetchone()[0])
+
     def finish(self):
         self.cur.close()
         self.conn.close()
-        sys.stderr.write(f"\nDump selesai -> MariaDB {self.label}\n")
+        sys.stderr.write(f"\nSelesai -> MariaDB {self.label}\n")
 
 
 # ---------------------------------------------------------------------------
