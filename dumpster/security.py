@@ -635,7 +635,7 @@ class SecurityLayer:
         return "\n".join(lines)
 
     # --- self-test NYATA: menembak situs cek, melaporkan apa yg terlihat ---
-    def selftest_live(self, reveal_real_ip=True, verify=None):
+    def selftest_live(self, reveal_real_ip=True, verify=None, real_ip=None):
         """Tembak situs pengecekan. Return (teks_laporan, ok_bool).
         ok=False bila: tidak lewat Tor padahal harusnya, atau IP exit == IP asli
         (anonimitas IP gagal)."""
@@ -680,23 +680,20 @@ class SecurityLayer:
         else:
             out.append(f"[2] ipinfo.io -> {j}")
 
-        # 3) bandingkan dgn IP ASLI (hit LANGSUNG -> membongkar IP asli ke
-        #    ipinfo sekali; matikan dgn reveal_real_ip=False)
-        if reveal_real_ip and self.proxy_url:
+        # 3) bandingkan dgn IP ASLI. Jika real_ip dioper (mode multi-worker),
+        #    JANGAN hit langsung lagi — pakai nilai itu (hindari bongkar N kali).
+        if real_ip is None and reveal_real_ip and self.proxy_url:
             _warn("selftest: menghubungi ipinfo.io TANPA proxy untuk ambil IP "
                   "asli (membongkar IP aslimu ke ipinfo sekali).")
             st, j, dt = _get(plain_session(verify=True),
                              "https://ipinfo.io/json")
-            if isinstance(j, dict):
-                real = j.get("ip")
-                same = (not real) or (real == exit_ip)
-                if same:
-                    ok = False
-                verdict = "SAMA / tak bisa pastikan (!)" if same else "BERBEDA (bagus)"
-                out.append(f"[3] IP asli (langsung)={real} vs exit={exit_ip} "
-                           f"-> {verdict}")
-            else:
-                out.append(f"[3] IP asli -> {j}")
+            real_ip = j.get("ip") if isinstance(j, dict) else None
+        if real_ip is not None:
+            same = (real_ip == exit_ip) or (not real_ip)
+            if same:
+                ok = False
+            verdict = "SAMA / tak bisa pastikan (!)" if same else "BERBEDA (bagus)"
+            out.append(f"[3] IP asli={real_ip} vs exit={exit_ip} -> {verdict}")
         elif not self.proxy_url:
             ok = False
             out.append("[3] TANPA proxy -> situs melihat IP ASLImu (tak anonim)")
@@ -794,6 +791,17 @@ def from_env(proxy=None, tor=False, tor_proxy=None, jitter=None,
         is_tor=is_tor, isolate_streams=iso, rotate_every=rev, rotate_mode=rmode,
         control_addr=ctrl, control_pw=ctrl_pw, opsec_strict=strict,
         jitter_dist=jdist, impersonate_pool=imp_pool)
+
+
+def capture_real_ip(timeout=20):
+    """Ambil IP publik asli SEKALI (koneksi langsung). Untuk dioper ke pretest
+    tiap worker agar tak membongkar IP berulang. None bila gagal."""
+    try:
+        sess = plain_session(verify=True)
+        st, body = sess.request("GET", "https://ipinfo.io/json", timeout=timeout)
+        return json.loads(body).get("ip")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _main(argv=None):
