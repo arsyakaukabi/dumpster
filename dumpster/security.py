@@ -33,9 +33,15 @@ Config via env (semua opsional):
     TARIK_PROXY            socks5h://host:port | socks5:// | socks4a:// | http://
     TARIK_TOR             true -> paksa proxy ke Tor (socks5h://127.0.0.1:9050)
     TARIK_TOR_PROXY       override URL SOCKS Tor
-    TARIK_IMPERSONATE     mis. chrome131 | chrome133 | edge127 | safari17_0
-                          (mengaktifkan transport curl_cffi; pakai versi yang
-                           DIDUKUNG curl_cffi terpasang & UMUM di populasi)
+    TARIK_IMPERSONATE     profil curl_cffi. DISARANKAN pakai ALIAS yang auto
+                          mengikuti versi terbaru & tak pernah basi/invalid:
+                          chrome | safari | chrome_android | safari_ios.
+                          Boleh DAFTAR dipisah ',' utk dirotasi per identitas,
+                          mis. "chrome,safari". Versi pin juga boleh (chrome131,
+                          safari17_0) tapi HARUS yang didukung curl_cffi-mu;
+                          Edge praktis TIDAK tersedia di curl_cffi. Cek target:
+                          python3 -c "import curl_cffi.requests as r;
+                          print(r.BrowserType.__members__.keys())"
     TARIK_ISOLATE         true/false -> stream isolation per identitas
                           (default: true bila Tor). Tiap identitas pakai user
                           SOCKS acak -> Tor (IsolateSOCKSAuth) bikin circuit baru.
@@ -79,6 +85,13 @@ def env_bool(name, default=False):
 
 def _warn(msg):
     print(f"[security][WARN] {msg}", file=sys.stderr)
+
+
+def _is_impersonate_error(e):
+    """Deteksi error 'impersonate target tak didukung' lintas-versi curl_cffi
+    tanpa import tipe spesifik (path-nya beda antar versi)."""
+    return ("impersonat" in type(e).__name__.lower()
+            or "impersonat" in str(e).lower())
 
 
 _VERIFY_OFF_WARNED = False
@@ -352,14 +365,21 @@ class SecurityLayer:
                  rng=None, debug=False, verify=True, is_tor=False,
                  isolate_streams=None, rotate_every=0, rotate_mode="isolate",
                  control_addr=TOR_CONTROL_DEFAULT, control_pw=None,
-                 opsec_strict=False, jitter_dist="uniform"):
+                 opsec_strict=False, jitter_dist="uniform",
+                 impersonate_pool=None):
         self.proxy_url = proxy_url
         self.rotate_ua = rotate_ua
         self.ua_pool = list(ua_pool) if ua_pool else list(DEFAULT_UA_POOL)
         self.jitter = jitter
         self.jitter_dist = jitter_dist
         self.extra_headers = dict(extra_headers or {})
-        self.impersonate = impersonate or None
+        # impersonate_pool: daftar profil curl_cffi untuk dirotasi per identitas
+        # (UA + JA3 berganti BERBARENGAN & tetap konsisten). impersonate =
+        # profil aktif saat ini (diambil dari pool bila ada).
+        self.impersonate_pool = list(impersonate_pool) if impersonate_pool else None
+        self.impersonate = (impersonate
+                            or (self.impersonate_pool[0]
+                                if self.impersonate_pool else None))
         self.rng = rng or random.Random()
         self.debug = debug
         self.verify = verify
@@ -435,6 +455,9 @@ class SecurityLayer:
         verify = self.verify if verify is None else verify
         self._identity_n += 1
         self._req_count = 0
+        # rotasi profil impersonate -> UA & JA3 berganti BERBARENGAN & konsisten
+        if self.impersonate_pool:
+            self.impersonate = self.rng.choice(self.impersonate_pool)
         self._current_ua = self._pick_ua()
 
         if self.rotate_mode == "newnym" and self.is_tor:
@@ -447,8 +470,23 @@ class SecurityLayer:
         else:
             proxy = self._iso_proxy_url()
 
-        self._session = self._build_session(proxy, verify)
-        self._log(f"identitas #{self._identity_n} via {proxy} (ua={self._current_ua[:30]!r})")
+        # build session; bila profil impersonate tak didukung curl_cffi versimu,
+        # coba profil lain di pool (sekali) daripada crash di tengah dump.
+        try:
+            self._session = self._build_session(proxy, verify)
+        except Exception as e:  # noqa: BLE001
+            if self.impersonate_pool and len(self.impersonate_pool) > 1:
+                bad = self.impersonate
+                self.impersonate_pool = [p for p in self.impersonate_pool
+                                         if p != bad]
+                _warn(f"profil '{bad}' gagal ({e}); dibuang dari pool, coba lain")
+                self.impersonate = self.rng.choice(self.impersonate_pool)
+                self._session = self._build_session(proxy, verify)
+            else:
+                raise
+        prof = f" profil={self.impersonate}" if self.impersonate else ""
+        self._log(f"identitas #{self._identity_n} via {proxy}{prof} "
+                  f"(ua={self._current_ua[:30]!r})")
         return self._session
 
     def _ensure_session(self, verify=None):
@@ -482,8 +520,32 @@ class SecurityLayer:
                     + "; ".join(findings))
 
         self.wait()
-        status, body = sess.request(method, url, data=data, headers=hdrs,
-                                    timeout=timeout)
+        try:
+            status, body = sess.request(method, url, data=data, headers=hdrs,
+                                        timeout=timeout)
+        except Exception as e:  # noqa: BLE001
+            # ImpersonateError biasanya muncul saat REQUEST (bukan saat Session
+            # dibuat). Buang profil yang gagal, ganti, lalu coba SEKALI lagi.
+            if not _is_impersonate_error(e):
+                raise
+            bad = self.impersonate
+            if self.impersonate_pool:
+                self.impersonate_pool = [p for p in self.impersonate_pool
+                                         if p != bad] or None
+            if not self.impersonate_pool:
+                # tak ada alternatif pin -> alias 'chrome' (auto versi terbaru,
+                # paling aman & tak pernah basi)
+                self.impersonate = "chrome"
+                _warn(f"impersonate '{bad}' tak didukung curl_cffi-mu & pool "
+                      f"habis; fallback ke alias 'chrome'. Pakai alias "
+                      f"(chrome/safari) agar tak pernah invalid.")
+            else:
+                _warn(f"impersonate '{bad}' tak didukung; dibuang dari pool, "
+                      f"coba profil lain.")
+            self.new_identity()  # rebuild session (exit + profil baru)
+            status, body = self._session.request(method, url, data=data,
+                                                 headers=self.headers(),
+                                                 timeout=timeout)
         self._req_count += 1
         self.count += 1
         return status, body
@@ -532,6 +594,9 @@ class SecurityLayer:
 
     # --- introspeksi ---
     def transport_name(self):
+        if self.impersonate and self.impersonate_pool:
+            return (f"curl_cffi (rotasi {len(self.impersonate_pool)} profil: "
+                    f"{', '.join(self.impersonate_pool)})")
         return (f"curl_cffi (impersonate={self.impersonate})"
                 if self.impersonate else "urllib + PySocks")
 
@@ -658,7 +723,12 @@ def from_env(proxy=None, tor=False, tor_proxy=None, jitter=None,
                      or TOR_DEFAULT)
     is_tor = bool(use_tor or (proxy_url and "127.0.0.1:9050" in proxy_url))
 
-    imp = impersonate or os.environ.get("TARIK_IMPERSONATE") or None
+    # TARIK_IMPERSONATE boleh berisi DAFTAR profil dipisah ',' -> dirotasi
+    # per identitas (UA & JA3 ganti bareng). Satu nilai = perilaku lama.
+    imp_raw = impersonate or os.environ.get("TARIK_IMPERSONATE") or ""
+    imp_list = [x.strip() for x in imp_raw.split(",") if x.strip()]
+    imp = imp_list[0] if imp_list else None
+    imp_pool = imp_list if len(imp_list) > 1 else None
 
     if jitter:
         lo, _, hi = jitter.partition(",")
@@ -704,7 +774,7 @@ def from_env(proxy=None, tor=False, tor_proxy=None, jitter=None,
         extra_headers=eh, impersonate=imp, rng=rng, debug=debug, verify=vrf,
         is_tor=is_tor, isolate_streams=iso, rotate_every=rev, rotate_mode=rmode,
         control_addr=ctrl, control_pw=ctrl_pw, opsec_strict=strict,
-        jitter_dist=jdist)
+        jitter_dist=jdist, impersonate_pool=imp_pool)
 
 
 def _main(argv=None):

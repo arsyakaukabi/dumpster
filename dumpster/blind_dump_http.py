@@ -107,7 +107,10 @@ def install_pause_handler():
 # Klien endpoint — transport. Memakai SecurityLayer bila diberikan, kalau None
 # jalan polos (opener langsung + header minimal).
 # ---------------------------------------------------------------------------
-def plain_opener(verify=False):
+def plain_opener(verify=True):
+    if not verify:
+        sys.stderr.write("[WARN] verifikasi TLS dimatikan (verify=False) — "
+                         "rentan MITM.\n")
     ctx = (ssl.create_default_context() if verify
            else ssl._create_unverified_context())
     return urllib.request.build_opener(
@@ -116,61 +119,50 @@ def plain_opener(verify=False):
 
 
 class Tarik:
-    def __init__(self, endpoint, kunci="direct", verify=False, timeout=60,
+    def __init__(self, endpoint, kunci="direct", verify=True, timeout=60,
                  security=None):
         self.url = endpoint
         self.kunci = kunci
         self.timeout = timeout
         self.security = security
-        # security present -> session-nya (urllib/curl_cffi); kalau tidak,
-        # transport polos langsung.
-        if security:
-            self.session = security.make_session(verify)
-        else:
-            self.session = None
+        # Mode secure: SecurityLayer.fetch() mengelola sesinya sendiri (rotasi
+        # identitas, cookie jar bersih, OPSEC lint, jitter) — tak ada lagi
+        # session manual di sini. verify mode secure dipegang SecurityLayer
+        # (TARIK_VERIFY). Mode polos: opener langsung.
+        if not security:
             self.opener = plain_opener(verify)
 
     def query(self, sql):
         """Kirim SQL, kembalikan hasil JSON (list untuk SELECT)."""
         payload = json.dumps({"kunci": self.kunci, "sql": sql}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
 
         if self.security:
-            slept = self.security.wait()                 # jitter
-            headers = self.security.headers()            # UA/header sesuai mode
-            headers["Content-Type"] = "application/json"
-            self.security.count += 1
-            if self.security.debug:
-                ua = headers.get("User-Agent", "(curl_cffi)")
-                sys.stderr.write(
-                    f"[req#{self.security.count}] sleep={slept:.3f}s "
-                    f"via={self.session.kind} ua=\"{ua[:40]}\"\n")
-            status, text = self.session.request(
+            # fetch() menangani: rotasi identitas (TARIK_ROTATE_EVERY) +
+            # stream isolation + OPSEC lint + jitter, lalu mengirim request.
+            # Tak ada lagi wait()/headers()/count manual di sini.
+            status, text = self.security.fetch(
                 "POST", self.url, data=payload, headers=headers,
                 timeout=self.timeout)
-            if status >= 400:
-                try:
-                    detail = json.loads(text).get("detail", text)
-                except Exception:
-                    detail = text
-                raise RuntimeError(f"endpoint error [{status}] pada SQL:\n"
-                                   f"  {sql}\n  -> {detail}")
-            return json.loads(text)
-
-        # --- tanpa security: urllib langsung ---
-        headers = {"Content-Type": "application/json"}
-        req = urllib.request.Request(
-            self.url, data=payload, headers=headers, method="POST")
-        try:
-            with self.opener.open(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
+        else:
+            # --- tanpa security: urllib langsung ---
+            req = urllib.request.Request(
+                self.url, data=payload, headers=headers, method="POST")
             try:
-                detail = json.loads(body).get("detail", body)
+                with self.opener.open(req, timeout=self.timeout) as resp:
+                    status, text = (getattr(resp, "status", 200),
+                                    resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                status, text = e.code, e.read().decode("utf-8", "replace")
+
+        if status >= 400:
+            try:
+                detail = json.loads(text).get("detail", text)
             except Exception:
-                detail = body
-            raise RuntimeError(f"endpoint error [{e.code}] pada SQL:\n"
+                detail = text
+            raise RuntimeError(f"endpoint error [{status}] pada SQL:\n"
                                f"  {sql}\n  -> {detail}")
+        return json.loads(text)
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +401,8 @@ def main():
     sec.add_argument("--tor-port", type=int, default=None,
                      help="port SOCKS Tor (default 9050)")
     sec.add_argument("--impersonate", default=None,
-                     help="TLS-impersonation via curl_cffi (mis. chrome124, "
-                          "edge101, safari17_0); implikasi: --secure")
+                     help="TLS-impersonation via curl_cffi (mis. chrome131, "
+                          "edge127, safari17_0); implikasi: --secure")
     sec.add_argument("--jitter", default=None,
                      help="jeda acak antar request 'min,max' detik (mis. 0.3,1.5)")
     sec.add_argument("--no-rotate-ua", action="store_true",
@@ -421,6 +413,23 @@ def main():
                      help="cetak UA & sleep tiap request ke stderr")
     sec.add_argument("--anon-selftest", action="store_true",
                      help="tampilkan konfigurasi security lalu keluar")
+    sec.add_argument("--anon-selftest-live", action="store_true",
+                     help="self-test NYATA: tembak endpoint, cek IP exit & JA3")
+    sec.add_argument("--rotate-every", type=int,
+                     default=int(os.environ.get("TARIK_ROTATE_EVERY", "0") or 0),
+                     help="ganti identitas (exit+cookie+UA) tiap N request "
+                          "(0=off; default dari TARIK_ROTATE_EVERY)")
+    sec.add_argument("--rotate-mode", choices=("isolate", "newnym"),
+                     default=os.environ.get("TARIK_ROTATE_MODE", "isolate"),
+                     help="cara rotasi: isolate (halus) | newnym (semua circuit)")
+    sec.add_argument("--opsec-strict", action="store_true",
+                     default=str(os.environ.get("TARIK_OPSEC_STRICT", "")).lower()
+                     in ("1", "true", "yes", "on"),
+                     help="TOLAK request yang membawa identifier "
+                          "(auth/cookie/email/token panjang)")
+    sec.add_argument("--jitter-dist", choices=("uniform", "exp"),
+                     default=os.environ.get("TARIK_JITTER_DIST", "uniform"),
+                     help="distribusi jitter (exp lebih menyerupai manusia)")
     args = ap.parse_args()
 
     # resolusi endpoint
@@ -433,7 +442,9 @@ def main():
     # --- tentukan apakah layer security dipakai ---
     use_secure = (args.secure or bool(args.proxy) or bool(args.jitter)
                   or args.no_rotate_ua or args.anon_selftest
-                  or args.tor or bool(args.impersonate))
+                  or args.anon_selftest_live or args.tor
+                  or bool(args.impersonate) or args.rotate_every > 0
+                  or args.opsec_strict)
     if args.no_secure:
         use_secure = False
 
@@ -442,13 +453,24 @@ def main():
         seclayer = load_security_module()
         tor_proxy = (f"socks5h://127.0.0.1:{args.tor_port}"
                      if args.tor_port else None)
+        # JANGAN paksa verify=False (default consumer) ke SecurityLayer — itu
+        # mematikan verifikasi sertifikat & membuka MITM exit-node. Kirim True
+        # hanya bila operator eksplisit --verify / TARIK_VERIFY; selain itu
+        # biarkan default SecurityLayer (verify=True).
+        verify_override = True if args.verify else None
         security = seclayer.from_env(
             proxy=args.proxy, tor=args.tor, tor_proxy=tor_proxy,
             impersonate=args.impersonate, jitter=args.jitter,
-            rotate_ua=not args.no_rotate_ua, seed=args.seed, debug=args.debug)
+            rotate_ua=not args.no_rotate_ua, seed=args.seed, debug=args.debug,
+            verify=verify_override, rotate_every=args.rotate_every,
+            rotate_mode=args.rotate_mode, opsec_strict=args.opsec_strict,
+            jitter_dist=args.jitter_dist)
 
     if args.anon_selftest:
         print(security.selftest_text(endpoint))
+        return
+    if args.anon_selftest_live:
+        print(security.selftest_live())
         return
 
     t = Tarik(endpoint, kunci=args.kunci, verify=args.verify, security=security)
