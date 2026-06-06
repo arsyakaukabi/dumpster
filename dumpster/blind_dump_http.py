@@ -734,7 +734,8 @@ def main():
     # --- layer security (opsional) ---
     sec = ap.add_argument_group("layer security (opsional)")
     sec.add_argument("--secure", action="store_true",
-                     help="aktifkan layer security (modul security.py)")
+                     help="(now default; kept for backward compatibility; "
+                          "security is always on unless --no-secure)")
     sec.add_argument("--no-secure", action="store_true",
                      help="paksa NONAKTIF walau --proxy/--jitter diberikan")
     sec.add_argument("--proxy", default=None,
