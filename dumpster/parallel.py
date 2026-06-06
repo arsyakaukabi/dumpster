@@ -7,6 +7,7 @@ run_parallel) memakai dependency-injection sehingga bisa diuji dengan fake.
 """
 import queue
 import threading
+from dataclasses import dataclass
 
 # DATA_TYPE numerik yang aman dibagi sebagai rentang integer.
 PK_NUMERIC_TYPES = {"int", "bigint", "smallint", "tinyint", "mediumint"}
@@ -42,3 +43,44 @@ def pk_windows(min_pk, max_pk, batch):
         wins.append((lo, hi))
         lo = hi
     return wins
+
+
+@dataclass
+class DumpTask:
+    db: str
+    table: str
+    lane: str                  # "pk_range" | "keyset" | "offset"
+    columns: list              # [(name, data_type), ...]
+    est_rows: int
+    pk_col: str = None         # pk_range & keyset
+    pk_cols: list = None       # keyset (composite ok)
+    lo: int = None             # pk_range half-open [lo, hi)
+    hi: int = None
+
+
+def build_plan(metas, batch):
+    """metas: list of dict {db, table, pk_cols, col_types, columns, rows,
+    min_pk, max_pk}. Hasilkan daftar DumpTask, diurutkan est_rows menurun (LPT)
+    supaya tabel raksasa mulai duluan & ekor kecil."""
+    tasks = []
+    for m in metas:
+        lane = choose_lane(m["pk_cols"], m["col_types"])
+        common = dict(db=m["db"], table=m["table"], lane=lane,
+                      columns=m["columns"])
+        if lane == "pk_range":
+            wins = pk_windows(m["min_pk"], m["max_pk"], batch)
+            # est per-window: bagi rata (perkiraan; cuma untuk urutan/progress)
+            per = max(1, m["rows"] // max(1, len(wins))) if wins else m["rows"]
+            if not wins:                       # tabel kosong -> satu task hampa
+                tasks.append(DumpTask(est_rows=0, pk_col=m["pk_cols"][0],
+                                      lo=0, hi=0, **common))
+            for lo, hi in wins:
+                tasks.append(DumpTask(est_rows=per, pk_col=m["pk_cols"][0],
+                                      lo=lo, hi=hi, **common))
+        elif lane == "keyset":
+            tasks.append(DumpTask(est_rows=m["rows"], pk_col=m["pk_cols"][0],
+                                  pk_cols=list(m["pk_cols"]), **common))
+        else:  # offset
+            tasks.append(DumpTask(est_rows=m["rows"], **common))
+    tasks.sort(key=lambda t: t.est_rows, reverse=True)
+    return tasks

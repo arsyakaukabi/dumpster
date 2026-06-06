@@ -30,3 +30,33 @@ def test_pk_windows():
     # hi is exclusive and always covers max
     wins = P.pk_windows(0, 99, 25)
     assert wins[0] == (0, 25) and wins[-1] == (75, 100)
+
+
+def _meta(table, pk_cols, col_types, rows, lane=None, mn=None, mx=None):
+    return {
+        "db": "d", "table": table, "pk_cols": pk_cols, "col_types": col_types,
+        "columns": [(c, col_types[c]) for c in col_types],
+        "rows": rows, "min_pk": mn, "max_pk": mx,
+    }
+
+
+def test_build_plan_lanes_and_order():
+    metas = [
+        _meta("small_off", [], {"x": "int"}, 50),                     # offset
+        _meta("comp", ["a", "b"], {"a": "int", "b": "int"}, 9000),    # keyset
+        _meta("big", ["id"], {"id": "bigint"}, 100000, mn=1, mx=100000),  # pk_range
+    ]
+    tasks = P.build_plan(metas, batch=25000)
+    # pk_range table -> 4 window tasks; others -> 1 task each => 6 total
+    assert len(tasks) == 6
+    lanes = {(t.table, t.lane) for t in tasks}
+    assert ("small_off", "offset") in lanes
+    assert ("comp", "keyset") in lanes
+    assert ("big", "pk_range") in lanes
+    # LPT: first task is the largest est_rows
+    assert tasks[0].est_rows == max(t.est_rows for t in tasks)
+    # pk_range windows carry lo/hi; whole-table tasks don't
+    big = [t for t in tasks if t.lane == "pk_range"]
+    assert {(t.lo, t.hi) for t in big} == {(1, 25001), (25001, 50001),
+                                           (50001, 75001), (75001, 100001)}
+    assert big[0].pk_col == "id"
