@@ -75,6 +75,7 @@ class ReqLog:
         self.max_resp = max_resp           # 0 = tanpa batas
         self.n = 0
         self.last = None
+        self._lock = threading.Lock()
         self._fh = open(path, "a", encoding="utf-8") if path else None
 
     def _trunc(self, s):
@@ -84,20 +85,21 @@ class ReqLog:
 
     def record(self, method, url, payload, status=None, latency=None,
                response=None, error=None, phase=None):
-        self.n += 1
         if isinstance(payload, bytes):
             payload = payload.decode("utf-8", "replace")
-        rec = {
-            "ts": datetime.datetime.now().isoformat(timespec="milliseconds"),
-            "n": self.n, "method": method, "url": url, "status": status,
-            "latency_s": round(latency, 3) if latency is not None else None,
-            "phase": phase, "payload": payload,
-            "response": self._trunc(response), "error": error,
-        }
-        self.last = rec
-        if self._fh:
-            self._fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            self._fh.flush()
+        with self._lock:
+            self.n += 1
+            rec = {
+                "ts": datetime.datetime.now().isoformat(timespec="milliseconds"),
+                "n": self.n, "method": method, "url": url, "status": status,
+                "latency_s": round(latency, 3) if latency is not None else None,
+                "phase": phase, "payload": payload,
+                "response": self._trunc(response), "error": error,
+            }
+            self.last = rec
+            if self._fh:
+                self._fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self._fh.flush()
 
     def close(self):
         if self._fh:
