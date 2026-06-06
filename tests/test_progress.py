@@ -21,6 +21,17 @@ def test_render_bar():
     assert P.render_bar(0, 0, 10).endswith("0.0%")
     assert P.render_bar(76, 100, 10) == "|#######   | 76.0%", P.render_bar(76, 100, 10)
 
+def test_progress_non_tty():
+    import io
+    buf = io.StringIO()
+    pr = P.Progress(grand_total=100, done_already=0, out=buf, tty=False, min_interval=0)
+    pr.start_table("orders", 100, 0)
+    pr.update(50)
+    pr.close()
+    s = buf.getvalue()
+    assert "orders" in s and "overall" in s, s
+
 if __name__ == "__main__":
     test_human_count(); test_fmt_eta(); test_render_bar()
+    test_progress_non_tty()
     print("OK")
