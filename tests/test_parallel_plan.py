@@ -76,3 +76,8 @@ def test_is_bookkeeping_table():
     assert D.is_bookkeeping("_dumpster_anything") is True
     assert D.is_bookkeeping("users") is False
     assert D.is_bookkeeping("dumpster_x") is False  # must start with _dumpster
+
+
+def test_range_key_and_parse():
+    assert P.range_key(5, 15) == (5, 15)
+    assert P.parse_done_rows([(0, 10), ("10", "20")]) == {(0, 10), (10, 20)}

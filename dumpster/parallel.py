@@ -91,3 +91,13 @@ def remaining_windows(windows, done_set):
     (lo, hi) tuple sebagaimana disimpan _dumpster_done."""
     done = set(done_set or ())
     return [w for w in windows if w not in done]
+
+
+def range_key(lo, hi):
+    """Kunci stabil untuk satu jendela PK di checkpoint."""
+    return (int(lo), int(hi))
+
+
+def parse_done_rows(rows):
+    """rows: iterable of (lo, hi). -> set of (int, int)."""
+    return {(int(lo), int(hi)) for lo, hi in rows}

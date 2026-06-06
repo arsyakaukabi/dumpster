@@ -627,6 +627,35 @@ class MariaDBSink:
         self.cur.execute(f"SELECT COUNT(*) FROM `{table}`")
         return int(self.cur.fetchone()[0])
 
+    def ensure_checkpoint(self):
+        """Tabel bookkeeping per-DB tujuan. Dipanggil setelah USE <db>."""
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_done` ("
+            " tbl VARCHAR(255) NOT NULL,"
+            " lo BIGINT NOT NULL,"
+            " hi BIGINT NOT NULL,"
+            " n  BIGINT NOT NULL,"
+            " ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (tbl, lo, hi)) ENGINE=InnoDB")
+
+    def record_done(self, table, lo, hi, n):
+        """Catat satu jendela PK selesai (dipanggil writer SETELAH data commit)."""
+        self.cur.execute(
+            "INSERT IGNORE INTO `_dumpster_done` (tbl, lo, hi, n) "
+            "VALUES (%s, %s, %s, %s)", (table, int(lo), int(hi), int(n)))
+
+    def load_done(self, table):
+        """Set of (lo, hi) jendela yang sudah tercatat untuk satu tabel."""
+        self.cur.execute(
+            "SELECT lo, hi FROM `_dumpster_done` WHERE tbl=%s", (table,))
+        return {(int(lo), int(hi)) for lo, hi in self.cur.fetchall()}
+
+    def max_pk(self, table, pk_col):
+        """MAX(pk) di tujuan untuk resume keyset; None bila kosong."""
+        self.cur.execute(f"SELECT MAX(`{pk_col}`) FROM `{table}`")
+        v = self.cur.fetchone()[0]
+        return v
+
     def finish(self):
         self.cur.close()
         self.conn.close()
