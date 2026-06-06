@@ -23,47 +23,64 @@ Konfigurasi terpusat di **`.env`** (root) — endpoint, kredensial source &
 destination. Lihat `.env.example`. Loader `.env` minimal sudah tertanam di tiap
 script (tanpa `python-dotenv`); env yang sudah diset di shell tetap menang.
 
-## Cara cepat (script)
+## Cara pakai (seed → service → dumpster)
 
-Dari root proyek:
+Jalankan dari root proyek. Konfigurasi (host, kredensial, endpoint, nama DB)
+diambil dari `.env` — salin dari `.env.example` lebih dulu bila belum ada.
+
+### 1) SEED — isi MariaDB **sumber**
+
+Dua pilihan, tergantung butuhnya:
 
 ```bash
-./run_service.sh            # start service (background) + cek health
-./run_service.sh status     # cek status      (juga: stop | restart | fg)
+# a) Kecil & acak (cepat) — 5–10 tabel, puluhan baris. Lewat file .sql.
+python3 seeder/seed_random.py --out seed.sql
+mysql -h 127.0.0.1 -P 3306 -u admin -padmin < seed.sql      # -> DB: seed_random_db
 
-./run_dump.sh               # dump DB_NAME (.env) -> DEST_DB_NAME (.env)
-./run_dump.sh --list        # intip saja, tanpa nulis
-./run_dump.sh --fresh       # mulai bersih (DROP dest dulu, lalu dump)
+# b) Besar ~1 GB (skewed: 1–2 tabel dominan) — untuk uji progress/resume.
+#    Konek langsung & bulk-insert sampai SUM(DATA_LENGTH) >= target. Butuh pymysql.
+python3 seeder/seed_big.py --db seed_big_db --target-bytes 1000000000
+#    (uji cepat: pakai --target-bytes 50000000 untuk ~50MB)
 ```
+
+> Seeder menulis ke DB **sumber** yang dibaca service. Set `DB_NAME` di `.env`
+> ke DB yang mau di-expose (mis. `seed_big_db`).
+
+### 2) SERVICE — endpoint `/tarik`
+
+```bash
+./run_service.sh            # start (background) + cek health
+./run_service.sh status     # cek status   (juga: logs | stop | restart | fg)
+# manual: cd service && python3 app.py     (butuh cert.pem & key.pem di folder itu)
+```
+
+### 3) DUMPSTER — blind dump ke MariaDB **tujuan**
+
+Baca sumber **hanya** lewat endpoint; tulis langsung ke DB tujuan (`DEST_DB_*`).
+
+```bash
+./run_dump.sh --list                       # intip skema/tabel, tanpa nulis
+./run_dump.sh --db seed_big_db             # dump -> DEST_DB_NAME (.env)
+./run_dump.sh --db seed_big_db --dest-db salinan        # remap nama DB tujuan
+./run_dump.sh --db seed_big_db --fresh     # mulai bersih (DROP dest dulu)
+# manual setara: cd dumpster && python3 blind_dump_http.py --db seed_big_db
+```
+
+- **Resume**: kalau koneksi putus / di-pause, jalankan **perintah yang sama lagi** —
+  lanjut otomatis dari baris terakhir (offset diturunkan dari `COUNT(*)` dest).
+- **Pause**: tekan **Ctrl-C** → batch berjalan diselesaikan lalu berhenti; rerun = lanjut.
+- **Progress bar** tampil di terminal (per-tabel + overall, rows/s, ETA).
+- Verifikasi hasil: bandingkan `COUNT(*)` sumber vs tujuan.
 
 `run_dump.sh` otomatis memastikan service hidup dan memakai `--db` dari `.env`
-kalau tak disebut. Argumen lain diteruskan apa adanya ke dumper.
-
-## Alur manual (tanpa script)
-
-```bash
-# 1. SEED — buat database acak (source)
-cd seeder
-python3 seed_random.py --out seed.sql
-mysql -h 127.0.0.1 -P 3306 -u admin -padmin < seed.sql
-
-# 2. SERVICE — jalankan endpoint query (HTTPS, baca .env)
-cd ../service
-python3 app.py                       # butuh cert.pem & key.pem di folder ini
-
-# 3. DUMP — blind dump: baca via endpoint, tulis LANGSUNG ke MariaDB tujuan
-cd ../dumpster
-python3 blind_dump_http.py --list                 # intip (endpoint dari .env)
-python3 blind_dump_http.py --db seed_random_db     # -> tulis ke DEST_DB_NAME (.env)
-python3 blind_dump_http.py --db seed_random_db --fresh   # mulai bersih (DROP dest dulu)
-```
+bila tak disebut; argumen lain diteruskan apa adanya ke dumper. Detail opsi:
+[docs/dumpster.md](docs/dumpster.md).
 
 ## Catatan komponen
 
 ### seeder/
-- Hanya stdlib, tanpa dependency.
-- `--seed N` untuk reproducible; `--min-tables/--max-tables`; `--db` ganti nama DB.
-- Tiap import **DROP DATABASE** dulu (DB hasil generate, fresh tiap kali).
+- **`seed_random.py`** — generator skema+data acak ke file `.sql` (stdlib, tanpa dependency). `--seed N` reproducible; `--min-tables/--max-tables`; `--db`/`--out`.
+- **`seed_big.py`** — isi MariaDB sampai ~target byte (skewed, 1–2 tabel dominan berkolom padding); konek & bulk-insert langsung (butuh `pymysql`). `--target-bytes`, `--big`, `--pad-width`, `--seed`. DROP+CREATE DB tiap run (fresh).
 
 ### service/
 - Dependency: `python3-fastapi python3-uvicorn python3-pymysql` (via apt).
