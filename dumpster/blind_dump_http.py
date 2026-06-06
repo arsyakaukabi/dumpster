@@ -1035,9 +1035,13 @@ def main():
                 plan = PL.build_plan(metas, args.batch)
                 # buang jendela pk_range yang sudah tercatat checkpoint (resume)
                 resumed = []
+                done_cache = {}
                 for task in plan:
                     if task.lane == "pk_range":
-                        done = sink.load_done(task.table)
+                        done = done_cache.get(task.table)
+                        if done is None:
+                            done = sink.load_done(task.table)
+                            done_cache[task.table] = done
                         if (task.lo, task.hi) in done:
                             continue
                     resumed.append(task)
