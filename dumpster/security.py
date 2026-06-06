@@ -798,9 +798,10 @@ def capture_real_ip(timeout=20):
     tiap worker agar tak membongkar IP berulang. None bila gagal."""
     try:
         sess = plain_session(verify=True)
-        st, body = sess.request("GET", "https://ipinfo.io/json", timeout=timeout)
+        _, body = sess.request("GET", "https://ipinfo.io/json", timeout=timeout)
         return json.loads(body).get("ip")
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _warn("gagal ambil IP asli untuk pembanding pretest (" + type(e).__name__ + "); perbandingan IP dilewati — verifikasi anonimitas jadi kurang kuat.")
         return None
 
 
