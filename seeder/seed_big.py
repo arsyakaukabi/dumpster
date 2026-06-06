@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""
+Seeder skala besar: isi MariaDB sampai ~target byte (default 1 GB) dengan
+skema acak + 1-2 tabel "big" (skewed). Konek langsung (pymysql), bulk
+multi-row INSERT, ukur via SUM(DATA_LENGTH) (di-refresh ANALYZE TABLE).
+
+Menulis ke DB SUMBER (yang dibaca service /tarik). Kredensial dari .env (DB_*).
+
+Contoh:
+    python3 seed_big.py --db seed_big_db --target-bytes 1000000000
+    python3 seed_big.py --db seed_big_db --target-bytes 50000000   # 50MB cepat
+"""
+import argparse
+import os
+import sys
+import time
+import random
+
+import pymysql
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seed_random as S
+
+
+def load_dotenv():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(os.getcwd(), ".env"),
+                 os.path.join(here, ".env"),
+                 os.path.join(os.path.dirname(here), ".env")):
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        os.environ.setdefault(k.strip(),
+                                              v.strip().strip('"').strip("'"))
+            return path
+    return None
+
+
+def pad_gen(width):
+    def _gen(rng, i):
+        return S.sql_str(" ".join(rng.choice(S.WORDS)
+                                  for _ in range(max(1, width // 6))))
+    return _gen
+
+
+def main():
+    load_dotenv()
+    ap = argparse.ArgumentParser(description="Seeder MariaDB sampai ~target byte")
+    ap.add_argument("--db", default="seed_big_db")
+    ap.add_argument("--target-bytes", type=int, default=1_000_000_000)
+    ap.add_argument("--tables", type=int, default=None, help="jumlah tabel (default acak 6-8)")
+    ap.add_argument("--big", type=int, default=2, help="berapa tabel 'big'")
+    ap.add_argument("--pad-width", type=int, default=800, help="lebar kolom payload (byte)")
+    ap.add_argument("--rows-per-stmt", type=int, default=1000)
+    ap.add_argument("--commit-every", type=int, default=50000)
+    ap.add_argument("--seed", type=int, default=None)
+    args = ap.parse_args()
+
+    seed = args.seed if args.seed is not None else random.SystemRandom().randint(1, 2**31 - 1)
+    rng = random.Random(seed)
+    n_tables = args.tables or rng.randint(6, 8)
+    tables = S.build_schema(rng, n_tables)
+
+    big = rng.sample(tables, min(args.big, len(tables)))
+    for bt in big:
+        bt.columns.append(S.Column("payload", "TEXT", nullable=False,
+                                   gen=pad_gen(args.pad_width)))
+
+    print(f"seed={seed} tables={n_tables} big={[b.name for b in big]} "
+          f"target={args.target_bytes/1e6:.0f}MB")
+    # koneksi & sisanya diisi Task A3-A5
+    print("TODO: connect & seed")
+
+
+if __name__ == "__main__":
+    main()
