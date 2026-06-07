@@ -226,7 +226,8 @@ class Live:
 
     def set_total(self, grand):
         """Set grand total rows (call before run_parallel)."""
-        self.grand_total = grand
+        with self._lock:
+            self.grand_total = grand
 
     def note_retry(self):
         """Record a transient retry."""
@@ -315,57 +316,59 @@ class Live:
                         w["op_start"] = time.monotonic()
                         w["has_task_label"] = False
 
-    def _snapshot(self):
-        """Build state dict for render_dashboard (must be called under lock or
-        with atomic reads \u2014 we snapshot under lock here)."""
+    def _snapshot_locked(self, now):
+        """Build state dict for render_dashboard \u2014 CALLER must hold self._lock."""
         import progress as _prog
+        elapsed = now - self._t0
+        rows_done = self.rows_done
+        grand_total = self.grand_total
+        rate = rows_done / elapsed if elapsed > 0 else 0.0
+        remaining = grand_total - rows_done
+        eta = _prog.fmt_eta(remaining / rate) if rate > 0 else "?"
+        in_flight = sum(1 for w in self.workers.values() if w["phase"] == "NET")
+        workers_list = [
+            {
+                "wid": wid,
+                "phase": w["phase"],
+                "op": w["op"],
+                "op_elapsed": now - w["op_start"],
+                "req": w["req"],
+            }
+            for wid, w in self.workers.items()
+        ]
+        return {
+            "title": self.title,
+            "nworkers": self._nworkers,
+            "elapsed": elapsed,
+            "rows_done": rows_done,
+            "grand_total": grand_total,
+            "rate": rate,
+            "eta": eta,
+            "in_flight": in_flight,
+            "retries": self.retries,
+            "deferred": self.deferred,
+            "workers": workers_list,
+        }
+
+    def _snapshot(self):
+        """Build state dict for render_dashboard (acquires lock internally)."""
         now = time.monotonic()
         with self._lock:
-            elapsed = now - self._t0
-            rows_done = self.rows_done
-            grand_total = self.grand_total
-            rate = rows_done / elapsed if elapsed > 0 else 0.0
-            remaining = grand_total - rows_done
-            if rate > 0:
-                eta = _prog.fmt_eta(remaining / rate)
-            else:
-                eta = "?"
-            in_flight = sum(1 for w in self.workers.values() if w["phase"] == "NET")
-            workers_list = [
-                {
-                    "wid": wid,
-                    "phase": w["phase"],
-                    "op": w["op"],
-                    "op_elapsed": now - w["op_start"],
-                    "req": w["req"],
-                }
-                for wid, w in self.workers.items()
-            ]
-            return {
-                "title": self.title,
-                "nworkers": self._nworkers,
-                "elapsed": elapsed,
-                "rows_done": rows_done,
-                "grand_total": grand_total,
-                "rate": rate,
-                "eta": eta,
-                "in_flight": in_flight,
-                "retries": self.retries,
-                "deferred": self.deferred,
-                "workers": workers_list,
-            }
+            return self._snapshot_locked(now)
 
     def _paint_parallel(self):
-        """Repaint the multi-line dashboard block on TTY."""
+        """Repaint the multi-line dashboard block on TTY \u2014 fully atomic under lock."""
         import parallel as _par
-        state = self._snapshot()
-        lines = _par.render_dashboard(state)
-        block = "\n".join(lines)
-        if self._last_block > 0:
-            sys.stderr.write(f"\x1b[{self._last_block}A\x1b[J")
-        sys.stderr.write(block)
-        sys.stderr.flush()
-        self._last_block = len(lines)
+        now = time.monotonic()
+        with self._lock:
+            state = self._snapshot_locked(now)
+            lines = _par.render_dashboard(state)
+            block = "\n".join(lines) + "\n"
+            if self._last_block > 0:
+                sys.stderr.write(f"\x1b[{self._last_block}A\x1b[J")
+            sys.stderr.write(block)
+            sys.stderr.flush()
+            self._last_block = len(lines)
 
     def _paint_plain_parallel(self):
         """Emit a single plain-text progress line for non-TTY parallel mode."""
@@ -1231,20 +1234,21 @@ def main():
                 f"sisa={grand - done0}"
                 + (f"; {len(deferred)} tabel ditunda" if deferred else ""),
                 "+", 1)
-            progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
             import parallel as PL
             if args.workers <= 1:
                 # --- jalur sekuensial (perilaku lama, tetap dipertahankan) ---
+                progress = progmod.Progress(grand, done_already=done0)
                 for i, name in enumerate(base, 1):
                     stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
                           f"~{src_counts[name]} baris", indent=1)
                     columns = discover_columns(t, db, name)
                     dump_table_data(t, db, name, columns, sink, args.batch,
                                     progress, src_counts[name])
+                progress.close()
             else:
-                # --- jalur paralel ---
+                # --- jalur paralel (LIVE dashboard; tidak pakai Progress bar) ---
                 stage(f"Dump paralel {len(base)} tabel, {args.workers} worker",
                       indent=1)
                 # Aktifkan dashboard paralel (bila --live)
@@ -1304,7 +1308,6 @@ def main():
                         + ", ".join(f"`{n}`" for n in summary["deferred"]), "!", 1)
                 if summary["paused"]:
                     raise Paused()
-            progress.close()
             if deferred:
                 log(f"{len(deferred)} tabel ditunda (COUNT gagal): "
                     + ", ".join(f"`{n}`" for n in deferred[:8])
