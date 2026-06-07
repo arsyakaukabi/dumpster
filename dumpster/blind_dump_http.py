@@ -180,10 +180,18 @@ class Live:
         self._last_plain_ts = 0.0 # timestamp of last non-TTY plain line
 
     def enable_parallel(self, title, nworkers):
-        """Switch to parallel dashboard mode. Call before start()."""
-        self.parallel = True
-        self.title = title
-        self._nworkers = nworkers
+        """Switch to parallel dashboard mode. Aman dipanggil SETELAH start():
+        render loop mengecek self.parallel tiap tick."""
+        with self._lock:
+            # bersihkan sisa heartbeat 1-baris (mode sekuensial) bila ada,
+            # supaya dashboard mengambil alih layar dengan bersih.
+            if self._last_len:
+                sys.stderr.write("\r" + " " * self._last_len + "\r")
+                sys.stderr.flush()
+                self._last_len = 0
+            self.parallel = True
+            self.title = title
+            self._nworkers = nworkers
 
     def register_worker(self, wid):
         """Bind calling thread's ident to wid; create worker slot. Call from worker thread."""
@@ -361,6 +369,10 @@ class Live:
         import parallel as _par
         now = time.monotonic()
         with self._lock:
+            # sapu sisa heartbeat 1-baris bila transisi dari mode sekuensial
+            if self._last_len:
+                sys.stderr.write("\r" + " " * self._last_len + "\r")
+                self._last_len = 0
             state = self._snapshot_locked(now)
             lines = _par.render_dashboard(state)
             block = "\n".join(lines) + "\n"
@@ -406,9 +418,10 @@ class Live:
                     f"net~{self.net_total:.0f}s lokal~{self.local_total:.0f}s")
 
     def _run(self):
-        if self.parallel:
-            # Parallel render loop
-            while not self._stop.wait(0.5):
+        # Cek mode TIAP iterasi: start() bisa dipanggil saat masih sekuensial,
+        # lalu enable_parallel() membalik ke dashboard di tengah jalan.
+        while not self._stop.wait(0.5 if self.parallel else 1.0):
+            if self.parallel:
                 if not self.enabled:
                     continue
                 if self.tty:
@@ -418,9 +431,8 @@ class Live:
                     if now - self._last_plain_ts >= 5.0:
                         self._paint_plain_parallel()
                         self._last_plain_ts = now
-        else:
-            # Sequential single-line path (unchanged)
-            while not self._stop.wait(1.0):
+            else:
+                # Sequential single-line path (unchanged)
                 self._paint(self._render())
 
     def _paint(self, line):
