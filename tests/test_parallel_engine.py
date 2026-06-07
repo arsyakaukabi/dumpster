@@ -218,6 +218,70 @@ def test_pretest_worker_retries_then_aborts():
     assert sec2.rotations == 1
 
 
+def test_render_dashboard_basic():
+    """render_dashboard returns correct lines: pct, human counts, worker rows,
+    sorted by wid, no ANSI escape codes."""
+    state = {
+        "title": "seed_big_db → restored_db",
+        "nworkers": 4,
+        "elapsed": 134.0,
+        "rows_done": 412000,
+        "grand_total": 1000408,
+        "rate": 1800.0,
+        "eta": "5m20s",
+        "in_flight": 3,
+        "retries": 7,
+        "deferred": 0,
+        "workers": [
+            {"wid": 0, "phase": "NET",   "op": "vendor[300k:310k]",   "op_elapsed": 2.1, "req": 142},
+            {"wid": 1, "phase": "LOCAL", "op": "department (offset)",  "op_elapsed": 0.3, "req": 138},
+            {"wid": 3, "phase": "RETRY", "op": "backoff",              "op_elapsed": 1.2, "req": 9},
+            {"wid": 2, "phase": "IDLE",  "op": "-",                    "op_elapsed": 0.0, "req": 130},
+        ],
+    }
+    lines = P.render_dashboard(state)
+
+    # Must return a list
+    assert isinstance(lines, list)
+
+    # No ANSI escape codes anywhere
+    full = "\n".join(lines)
+    assert "\x1b" not in full, "ANSI escape code found in render_dashboard output"
+
+    # Overall line has correct percent, human counts
+    overall_line = next(l for l in lines if "%" in l)
+    assert "41%" in overall_line, f"Expected '41%' in overall line: {overall_line!r}"
+    # human_count(412000) => "412.0k" or "412k" — accept either
+    assert "412" in overall_line and "k" in overall_line, \
+        f"Expected '412...k' in overall line: {overall_line!r}"
+    assert "1.00M" in overall_line, f"Expected '1.00M' in overall line: {overall_line!r}"
+
+    # One worker line per worker entry (4 workers)
+    worker_lines = [l for l in lines if l.strip().startswith("W")]
+    assert len(worker_lines) == 4, f"Expected 4 worker lines, got {len(worker_lines)}"
+
+    # Worker lines sorted by wid (W0 < W1 < W2 < W3)
+    wids = []
+    for wl in worker_lines:
+        for part in wl.split():
+            if part.startswith("W") and part[1:].isdigit():
+                wids.append(int(part[1:]))
+                break
+    assert wids == sorted(wids), f"Worker lines not sorted by wid: {wids}"
+    assert wids == [0, 1, 2, 3], f"Expected wids [0,1,2,3], got {wids}"
+
+    # NET worker line contains "fetch" and the op label
+    net_line = next(l for l in worker_lines if "W0" in l)
+    assert "fetch" in net_line, f"NET worker line missing 'fetch': {net_line!r}"
+    assert "vendor[300k:310k]" in net_line or "vendor[300k" in net_line, \
+        f"NET worker line missing op: {net_line!r}"
+
+    # RETRY worker line (wid=3) contains "retry" and "backoff"
+    retry_line = next(l for l in worker_lines if "W3" in l)
+    assert "retry" in retry_line, f"RETRY worker line missing 'retry': {retry_line!r}"
+    assert "backoff" in retry_line, f"RETRY worker line missing 'backoff': {retry_line!r}"
+
+
 def test_workers_never_touch_sink():
     """Regression: every sink method call must originate from the single Writer
     thread — no worker thread may touch the sink directly."""

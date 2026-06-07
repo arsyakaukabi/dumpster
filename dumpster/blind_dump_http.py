@@ -141,6 +141,15 @@ def dump_last_exchange():
 # atau MENUNGGU ENDPOINT (NET), berapa lama, dan total request. Daemon thread.
 # Selalu menghitung request (walau tampilan --live off) untuk ringkasan akhir.
 # ---------------------------------------------------------------------------
+
+def _fmt_mmss_live(seconds):
+    """Format seconds as '2m14s' (or '45s' if < 60). Used by Live."""
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m{s % 60:02d}s"
+
+
 class Live:
     def __init__(self, enabled=False):
         self.enabled = enabled
@@ -155,6 +164,80 @@ class Live:
         self._stop = threading.Event()
         self._thread = None
         self._last_len = 0
+
+        # --- parallel mode state ---
+        self.parallel = False
+        self.tty = sys.stderr.isatty()
+        self.workers = {}          # wid -> dict(phase, op, op_start, req, has_task_label)
+        self.ident_map = {}        # thread ident -> wid
+        self.grand_total = 0
+        self.rows_done = 0
+        self.retries = 0
+        self.deferred = 0
+        self.title = ""
+        self._nworkers = 0
+        self._last_block = 0      # lines painted in last parallel repaint
+        self._last_plain_ts = 0.0 # timestamp of last non-TTY plain line
+
+    def enable_parallel(self, title, nworkers):
+        """Switch to parallel dashboard mode. Call before start()."""
+        self.parallel = True
+        self.title = title
+        self._nworkers = nworkers
+
+    def register_worker(self, wid):
+        """Bind calling thread's ident to wid; create worker slot. Call from worker thread."""
+        ident = threading.get_ident()
+        with self._lock:
+            self.ident_map[ident] = wid
+            self.workers[wid] = {
+                "phase": "IDLE",
+                "op": "-",
+                "op_start": time.monotonic(),
+                "req": 0,
+                "has_task_label": False,
+            }
+
+    def set_task(self, wid, label):
+        """Set a nice task label for a worker before it starts fetching."""
+        with self._lock:
+            w = self.workers.get(wid)
+            if w is None:
+                return
+            w["op"] = label
+            w["op_start"] = time.monotonic()
+            w["has_task_label"] = True
+
+    def set_idle(self, wid):
+        """Mark worker as idle (between tasks)."""
+        with self._lock:
+            w = self.workers.get(wid)
+            if w is None:
+                return
+            w["phase"] = "IDLE"
+            w["op"] = "-"
+            w["op_start"] = time.monotonic()
+            w["has_task_label"] = False
+
+    def add_rows(self, n):
+        """Accumulate rows written (used as on_rows in parallel mode)."""
+        with self._lock:
+            self.rows_done += n
+
+    def set_total(self, grand):
+        """Set grand total rows (call before run_parallel)."""
+        with self._lock:
+            self.grand_total = grand
+
+    def note_retry(self):
+        """Record a transient retry."""
+        with self._lock:
+            self.retries += 1
+
+    def note_deferred(self):
+        """Record a deferred table."""
+        with self._lock:
+            self.deferred += 1
 
     def start(self):
         if self.enabled and self._thread is None:
@@ -190,12 +273,127 @@ class Live:
         with self._lock:
             self.req_count += 1
         self._set("NET", op)
+        # Parallel: update the calling worker's state
+        if self.parallel:
+            ident = threading.get_ident()
+            with self._lock:
+                wid = self.ident_map.get(ident)
+                if wid is not None:
+                    w = self.workers.get(wid)
+                    if w is not None:
+                        w["phase"] = "NET"
+                        w["op_start"] = time.monotonic()
+                        w["req"] += 1
+                        # Only overwrite op if no set_task label is active
+                        if not w["has_task_label"]:
+                            w["op"] = op
 
     def end_net(self):
         self._set("LOKAL", "memproses hasil")
+        # Parallel: flip worker to LOCAL
+        if self.parallel:
+            ident = threading.get_ident()
+            with self._lock:
+                wid = self.ident_map.get(ident)
+                if wid is not None:
+                    w = self.workers.get(wid)
+                    if w is not None:
+                        w["phase"] = "LOCAL"
+                        w["op_start"] = time.monotonic()
 
     def set_local(self, op):
         self._set("LOKAL", op)
+        # Parallel: update worker phase based on op content
+        if self.parallel:
+            ident = threading.get_ident()
+            with self._lock:
+                wid = self.ident_map.get(ident)
+                if wid is not None:
+                    w = self.workers.get(wid)
+                    if w is not None:
+                        w["phase"] = "RETRY" if op.startswith("backoff") else "LOCAL"
+                        w["op"] = op
+                        w["op_start"] = time.monotonic()
+                        w["has_task_label"] = False
+
+    def _snapshot_locked(self, now):
+        """Build state dict for render_dashboard \u2014 CALLER must hold self._lock."""
+        import progress as _prog
+        elapsed = now - self._t0
+        rows_done = self.rows_done
+        grand_total = self.grand_total
+        rate = rows_done / elapsed if elapsed > 0 else 0.0
+        remaining = grand_total - rows_done
+        eta = _prog.fmt_eta(remaining / rate) if rate > 0 else "?"
+        in_flight = sum(1 for w in self.workers.values() if w["phase"] == "NET")
+        workers_list = [
+            {
+                "wid": wid,
+                "phase": w["phase"],
+                "op": w["op"],
+                "op_elapsed": now - w["op_start"],
+                "req": w["req"],
+            }
+            for wid, w in self.workers.items()
+        ]
+        return {
+            "title": self.title,
+            "nworkers": self._nworkers,
+            "elapsed": elapsed,
+            "rows_done": rows_done,
+            "grand_total": grand_total,
+            "rate": rate,
+            "eta": eta,
+            "in_flight": in_flight,
+            "retries": self.retries,
+            "deferred": self.deferred,
+            "workers": workers_list,
+        }
+
+    def _snapshot(self):
+        """Build state dict for render_dashboard (acquires lock internally)."""
+        now = time.monotonic()
+        with self._lock:
+            return self._snapshot_locked(now)
+
+    def _paint_parallel(self):
+        """Repaint the multi-line dashboard block on TTY \u2014 fully atomic under lock."""
+        import parallel as _par
+        now = time.monotonic()
+        with self._lock:
+            state = self._snapshot_locked(now)
+            lines = _par.render_dashboard(state)
+            block = "\n".join(lines) + "\n"
+            if self._last_block > 0:
+                sys.stderr.write(f"\x1b[{self._last_block}A\x1b[J")
+            sys.stderr.write(block)
+            sys.stderr.flush()
+            self._last_block = len(lines)
+
+    def _paint_plain_parallel(self):
+        """Emit a single plain-text progress line for non-TTY parallel mode."""
+        import progress as _prog
+        now = time.monotonic()
+        with self._lock:
+            elapsed = now - self._t0
+            rows_done = self.rows_done
+            grand_total = self.grand_total
+            rate = rows_done / elapsed if elapsed > 0 else 0.0
+            in_flight = sum(1 for w in self.workers.values() if w["phase"] == "NET")
+            retries = self.retries
+        pct = 0 if grand_total <= 0 else int(rows_done / grand_total * 100)
+        rate_h = _prog.human_count(int(rate))
+        rows_h = _prog.human_count(rows_done)
+        total_h = _prog.human_count(grand_total)
+        mmss = _fmt_mmss_live(elapsed)
+        remaining = grand_total - rows_done
+        eta = _prog.fmt_eta(remaining / rate) if rate > 0 else "?"
+        sys.stderr.write(
+            f"[live {mmss}] done {rows_h}/{total_h} {pct}%"
+            f" {rate_h}/s ETA {eta}"
+            f" | in-flight {in_flight} retries {retries}\n"
+        )
+        sys.stderr.flush()
 
     def _render(self):
         with self._lock:
@@ -208,8 +406,22 @@ class Live:
                     f"net~{self.net_total:.0f}s lokal~{self.local_total:.0f}s")
 
     def _run(self):
-        while not self._stop.wait(1.0):
-            self._paint(self._render())
+        if self.parallel:
+            # Parallel render loop
+            while not self._stop.wait(0.5):
+                if not self.enabled:
+                    continue
+                if self.tty:
+                    self._paint_parallel()
+                else:
+                    now = time.monotonic()
+                    if now - self._last_plain_ts >= 5.0:
+                        self._paint_plain_parallel()
+                        self._last_plain_ts = now
+        else:
+            # Sequential single-line path (unchanged)
+            while not self._stop.wait(1.0):
+                self._paint(self._render())
 
     def _paint(self, line):
         if not self.enabled:
@@ -223,11 +435,18 @@ class Live:
     def clear_line(self):
         if not self.enabled:
             return
-        with self._lock:
-            if self._last_len:
-                sys.stderr.write("\r" + " " * self._last_len + "\r")
-                sys.stderr.flush()
-                self._last_len = 0
+        if self.parallel:
+            with self._lock:
+                if self._last_block > 0:
+                    sys.stderr.write(f"\x1b[{self._last_block}A\x1b[J")
+                    sys.stderr.flush()
+                    self._last_block = 0
+        else:
+            with self._lock:
+                if self._last_len:
+                    sys.stderr.write("\r" + " " * self._last_len + "\r")
+                    sys.stderr.flush()
+                    self._last_len = 0
 
 
 LIVE = Live(enabled=False)   # diganti di main() sesuai flag --live
@@ -403,6 +622,7 @@ class Tarik:
                         log("ganti circuit/identitas untuk percobaan ulang", "*")
                     except Exception:  # noqa: BLE001
                         pass
+                LIVE.note_retry()
                 LIVE.set_local(f"backoff {wait:.0f}s sebelum retry")
                 log(f"tunggu {wait:.0f}s lalu coba lagi...", "*")
                 time.sleep(wait)
@@ -1014,22 +1234,26 @@ def main():
                 f"sisa={grand - done0}"
                 + (f"; {len(deferred)} tabel ditunda" if deferred else ""),
                 "+", 1)
-            progress = progmod.Progress(grand, done_already=done0)
 
             # pass 2: dump data
             import parallel as PL
             if args.workers <= 1:
                 # --- jalur sekuensial (perilaku lama, tetap dipertahankan) ---
+                progress = progmod.Progress(grand, done_already=done0)
                 for i, name in enumerate(base, 1):
                     stage(f"Dump `{db}`.`{name}` ({i}/{len(base)}) "
                           f"~{src_counts[name]} baris", indent=1)
                     columns = discover_columns(t, db, name)
                     dump_table_data(t, db, name, columns, sink, args.batch,
                                     progress, src_counts[name])
+                progress.close()
             else:
-                # --- jalur paralel ---
+                # --- jalur paralel (LIVE dashboard; tidak pakai Progress bar) ---
                 stage(f"Dump paralel {len(base)} tabel, {args.workers} worker",
                       indent=1)
+                # Aktifkan dashboard paralel (bila --live)
+                LIVE.enable_parallel(f"{db} → {target}", args.workers)
+                LIVE.set_total(grand)
                 sink.ensure_checkpoint()
                 metas = [build_table_meta(t, db, name, src_counts[name])
                          for name in base]
@@ -1075,7 +1299,8 @@ def main():
                 summary = PL.run_parallel(
                     resumed, make_client=_make_client, sink=sink,
                     nworkers=args.workers, batch=args.batch,
-                    on_rows=progress.update, stop_flag=_STOP, log=log)
+                    on_rows=LIVE.add_rows, stop_flag=_STOP, log=log,
+                    dash=LIVE)
                 if summary["fatal"] is not None:
                     raise summary["fatal"]
                 if summary["deferred"]:
@@ -1083,7 +1308,6 @@ def main():
                         + ", ".join(f"`{n}`" for n in summary["deferred"]), "!", 1)
                 if summary["paused"]:
                     raise Paused()
-            progress.close()
             if deferred:
                 log(f"{len(deferred)} tabel ditunda (COUNT gagal): "
                     + ", ".join(f"`{n}`" for n in deferred[:8])

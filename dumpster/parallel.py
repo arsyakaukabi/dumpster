@@ -277,6 +277,9 @@ def _run_task(client, task, batch):
 def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
     """Tarik task sampai habis/abort. Transient gagal -> defer tabel. HTTP
     4xx/5xx (RuntimeError) -> fatal abort. Pause -> stop ambil task baru."""
+    dash = ctx.get("dash")
+    if dash is not None:
+        dash.register_worker(wid)
     client = make_client(wid)
     while not ctx["abort"].is_set():
         if ctx["stop_flag"].get("flag"):
@@ -285,6 +288,8 @@ def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
             task = task_q.get_nowait()
         except queue.Empty:
             break
+        if dash is not None:
+            dash.set_task(wid, task_label(task))
         try:
             for item in _run_task(client, task, batch):
                 if ctx["abort"].is_set():
@@ -296,14 +301,111 @@ def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
         except Exception as e:           # noqa: BLE001 — transient pasca-retry
             with ctx["lock"]:
                 ctx["deferred"].add(task.table)
+            if dash is not None:
+                dash.note_deferred()
             ctx["log"](f"worker {wid}: tabel `{task.table}` ditunda: "
                        f"{type(e).__name__}: {e}", "!")
         finally:
             task_q.task_done()
+            if dash is not None:
+                dash.set_idle(wid)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard renderer (pure, no ANSI, unit-testable)
+# ---------------------------------------------------------------------------
+
+_PHASE_MAP = {
+    "NET":     ("⏳", "fetch"),
+    "LOCAL":   ("⚙",  "tulis"),
+    "RETRY":   ("🔁", "retry"),
+    "IDLE":    ("·",  "idle"),
+    "PRETEST": ("🔎", "pretest"),
+}
+
+
+def _fmt_mmss(seconds):
+    """Format seconds as '2m14s' (or '45s' if < 60)."""
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m{s % 60:02d}s"
+
+
+def render_dashboard(state):
+    """Pure renderer: take a state dict, return list[str] of lines (no ANSI,
+    no trailing newlines). Safe to call from any thread for unit-testing."""
+    import progress as _prog
+
+    title    = state["title"]
+    nworkers = state["nworkers"]
+    elapsed  = state["elapsed"]
+    rows_done   = state["rows_done"]
+    grand_total = state["grand_total"]
+    rate     = state["rate"]
+    eta      = state["eta"]
+    in_flight = state["in_flight"]
+    retries   = state["retries"]
+    deferred  = state["deferred"]
+    workers   = state["workers"]
+
+    mmss = _fmt_mmss(elapsed)
+
+    # Line 1 — header
+    hdr = f"┌ dumpster · {title} · {nworkers} workers ──── {mmss} ┐"
+    lines = [hdr]
+
+    # Line 2 — overall bar
+    BAR_WIDTH = 15
+    pct = 0 if grand_total <= 0 else rows_done / grand_total * 100
+    fill = int(pct / 100 * BAR_WIDTH)
+    bar = "█" * fill + "░" * (BAR_WIDTH - fill)
+    rd_h   = _prog.human_count(rows_done)
+    gt_h   = _prog.human_count(grand_total)
+    rate_h = _prog.human_count(int(rate))
+    overall = (f" overall  {bar}  {rd_h}/{gt_h}  {int(pct)}%"
+               f"   {rate_h}/s  ETA {eta}")
+    lines.append(overall)
+
+    # Line 3 — counters
+    lines.append(f" in-flight {in_flight}   retries {retries}   deferred {deferred}")
+
+    # Separator
+    lines.append("─ workers " + "─" * 50)
+
+    # Worker lines — sorted by wid
+    for w in sorted(workers, key=lambda x: x["wid"]):
+        phase = w["phase"]
+        icon, word = _PHASE_MAP.get(phase, ("?", phase.lower()))
+        wid       = w["wid"]
+        op        = w["op"]
+        op_el     = w["op_elapsed"]
+        req       = w["req"]
+        # Truncate op to 20 chars
+        op_trunc = op[:20]
+        wline = f" W{wid} {icon} {word:<5} {op_trunc:<20}  {op_el:4.1f}s  req{req:>3}"
+        lines.append(wline)
+
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Task label helper
+# ---------------------------------------------------------------------------
+
+def task_label(task):
+    """Human-readable label for a DumpTask (for dashboard display)."""
+    if task.lane == "pk_range":
+        lo_s = f"{task.lo // 1000}k" if task.lo >= 1000 else str(task.lo)
+        hi_s = f"{task.hi // 1000}k" if task.hi >= 1000 else str(task.hi)
+        return f"{task.table}[{lo_s}:{hi_s}]"
+    if task.lane == "keyset":
+        return f"{task.table} (keyset)"
+    return f"{task.table} (offset)"
 
 
 def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
-                 stop_flag, log, queue_max=64):
+                 stop_flag, log, dash=None, queue_max=64):
     """Jalankan plan paralel. Return summary dict:
     {written, deferred:[...], fatal:Exception|None, paused:bool}."""
     task_q = queue.Queue()
@@ -321,6 +423,7 @@ def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
         "lock": threading.Lock(),
         "stop_flag": stop_flag,
         "log": log,
+        "dash": dash,
     }
 
     workers = [threading.Thread(
