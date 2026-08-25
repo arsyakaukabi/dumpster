@@ -11,8 +11,10 @@ Dokumen ini menjelaskan **isi** modul layer security (`dumpster/security.py`) da
 
 ## 1. Isi layer security (`dumpster/security.py`)
 
-Modul mandiri, dipakai **opsional** oleh dumpster. Tiga tanggung jawab: memilih
-**transport**, menyiapkan **header per-request**, dan **jitter**.
+Modul mandiri, **aktif secara default** di dumpster (opt-out `--no-secure`).
+Tanggung jawabnya: memilih **transport**, mengelola **identitas** (exit + cookie
+jar + UA + profil TLS sebagai satu bundel), menyiapkan **header per-request**,
+**jitter**, dan **OPSEC lint**.
 
 ### 1.1 Tiga layer fingerprint yang ditangani
 
@@ -29,13 +31,16 @@ SQL — itu di luar jangkauan transport.
 
 | Komponen | Peran |
 |----------|-------|
-| `DEFAULT_UA_POOL` | 8 User-Agent browser realistis (mode urllib) |
+| `DEFAULT_UA_POOL` | User-Agent browser realistis (**hanya** mode urllib) |
+| `resolve_impersonate()` | pilih profil TLS: default `chrome`; `off` → urllib |
+| `close_session()` | tutup socket keep-alive saat rotasi identitas |
 | `Proxy`, `parse_proxy(url)` | Parse `socks5h://[user:pass@]host:port` → objek proxy (PySocks) |
 | `socks_handlers(proxy, ctx)` | Handler urllib HTTP/HTTPS via SOCKS (pengganti `sockshandler` yang rusak di Py3.12) |
 | **`UrllibSession`** | Transport urllib (opsional lewat SOCKS). `request()` → `(status, text)` |
 | **`CurlCffiSession`** | Transport curl_cffi: TLS-impersonation + proxy/Tor |
 | `plain_opener` / `plain_session` | Transport polos (tanpa security) |
-| **`SecurityLayer`** | Kelas inti: simpan konfigurasi + `make_session()`, `headers()`, `wait()` |
+| **`SecurityLayer`** | Kelas inti: konfigurasi + `fetch()`, `new_identity()`, `reset_connection()`, `headers()`, `wait()` |
+| `pretest_with_retry()` | pretest anonimitas; ganti exit lalu ulangi bila gagal |
 | `from_env(...)` | Factory: bangun `SecurityLayer` dari env `TARIK_*` (flag CLI menimpa env) |
 
 ### 1.3 Abstraksi `Session`
@@ -47,9 +52,26 @@ yang mana:
 session.request(method, url, data=None, headers=None, timeout=60) -> (status_code, body_text)
 ```
 
-`make_session(verify)` memilih:
-- `impersonate` diisi  → `CurlCffiSession` (menutup TLS + header sekaligus)
-- selain itu           → `UrllibSession` (lewat SOCKS bila `proxy_url` ada)
+Pemilihan transport (`resolve_impersonate`):
+- **default** → `CurlCffiSession` profil `chrome` — libcurl menyatukan koneksi
+  (keep-alive) dan menangani gzip, sekaligus menutup layer JA3
+- `TARIK_IMPERSONATE=off` / `--impersonate off`, atau curl_cffi tak terpasang
+  → `UrllibSession` (lewat SOCKS bila `proxy_url` ada)
+
+> **Kenapa curl_cffi jadi default.** urllib TIDAK menyatukan koneksi: tiap
+> request membuka TCP+TLS baru, yang di atas Tor berarti stream baru + handshake
+> 3-hop setiap kali. Terukur ~0.5-1.7 dtk/request (curl_cffi) vs ~3.3-4.9 dtk
+> (urllib) ke URL yang sama lewat Tor.
+>
+> Konsekuensinya: karena koneksi kini dipakai ulang, `new_identity()` **wajib**
+> menutup sesi lama (`close_session`). Socket keep-alive yang menganggur dari
+> identitas lama bisa terpakai ulang oleh identitas baru — dua 'identitas'
+> mendarat di exit node yang sama dan bisa dikorelasikan.
+
+`reset_connection()` membuat socket+TLS baru **tanpa** ganti identitas:
+kredensial SOCKS (jadi juga circuit Tor), cookie jar, UA, dan profil
+impersonate dipertahankan. Dipakai saat koneksi putus di tengah jalan —
+membuang circuit yang sehat di situasi itu justru memperlambat.
 
 ### 1.4 `SecurityLayer` — field & method
 
@@ -69,7 +91,18 @@ describe()/selftest_text() -> introspeksi konfigurasi
 | `TARIK_TOR` | `--tor` | rute lewat Tor (`socks5h://127.0.0.1:9050`) | off |
 | `TARIK_TOR_PROXY` | `--tor-port` | override URL/port SOCKS Tor | 9050 |
 | `TARIK_PROXY` | `--proxy` | proxy manual (alternatif Tor) | — |
-| `TARIK_IMPERSONATE` | `--impersonate` | target curl_cffi (`chrome124`, `edge101`, `safari17_0`…) | — |
+| `TARIK_IMPERSONATE` | `--impersonate` | profil curl_cffi (`chrome`, `safari`, `tor145`, `chrome131`…); `off` = paksa urllib | `chrome` |
+| `TARIK_ROTATE_EVERY` | `--rotate-every N` | ganti identitas tiap N request (0 = off) | 0 |
+| `TARIK_ROTATE_MODE` | `--rotate-mode` | `isolate` (kredensial SOCKS acak) \| `newnym` (SIGNAL NEWNYM, di-rate-limit Tor ~10 dtk) | `isolate` |
+| `TARIK_JITTER_DIST` | `--jitter-dist` | `uniform` \| `exp` (lebih menyerupai jeda manusia) | `uniform` |
+| `TARIK_OPSEC_STRICT` | `--opsec-strict` | TOLAK request yang membawa identifier | off |
+
+> **Catatan biaya rotasi.** Sejak transport default memakai koneksi keep-alive,
+> tiap rotasi identitas juga membuang koneksi TLS yang hangat — bukan sekadar
+> ganti string proxy. Untuk dump massal ke SATU target, `rotate_every` mahal dan
+> nyaris tak menambah anonimitas: yang menandai kamu adalah **pola perilaku**
+> (enumerasi `information_schema`), dan itu tak tertutup oleh ganti exit.
+> `--rotate-every 0` adalah default yang disarankan untuk dump.
 | `TARIK_JITTER_MIN/MAX` | `--jitter min,max` | jeda acak antar request | 0 |
 | `TARIK_ROTATE_UA` | `--no-rotate-ua` | rotasi UA (mode urllib) | true |
 | `TARIK_USER_AGENTS` | — | pool UA custom (dipisah `\|`) | pool bawaan |
@@ -80,16 +113,27 @@ describe()/selftest_text() -> introspeksi konfigurasi
 
 ### 1.6 Aktivasi dari dumpster
 
-Layer security **opsional**. Aktif bila salah satu diberikan: `--secure`,
-`--tor`, `--impersonate`, `--proxy`, `--jitter`, `--no-rotate-ua`. Paksa nonaktif:
-`--no-secure`.
+Layer security **AKTIF secara default**. `--secure` dipertahankan hanya untuk
+kompatibilitas dan tak melakukan apa-apa. Paksa nonaktif: `--no-secure`.
+
+Sebelum menyentuh endpoint asli, dumpster menjalankan **pretest anonimitas**
+(check.torproject.org, ipinfo.io, tls.browserleaks.com). Gagal → dump dibatalkan,
+supaya kamu tak membocorkan diri ke target. Pretest **mengganti exit node dan
+mengulang sampai 3 kali** sebelum menyerah: exit yang lambat atau masuk blocklist
+itu lumrah, dan menggugurkan run pada percobaan pertama hanya mendorong operator
+memakai `--force` — persis refleks yang gerbang ini ada untuk mencegah.
+IP asli diambil **sekali** lalu dipakai ulang semua percobaan.
+
+Yang membuat pretest GAGAL: tidak lewat Tor padahal harusnya; IP exit sama
+dengan IP asli; **atau IP exit tak terbaca sama sekali** — tidak tahu bukan
+berarti aman.
 
 ```bash
-# lokal (Tor TIDAK bisa localhost) → impersonate saja
-python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db
+# server sendiri di localhost → matikan (Tor tak bisa localhost)
+python3 blind_dump_http.py --no-secure --db seed_random_db
 
 # remote publik → full anonim
-python3 blind_dump_http.py --tor --impersonate chrome124 --verify \
+python3 blind_dump_http.py --tor --verify \
     --endpoint https://target/tarik --db namadb
 ```
 
@@ -303,18 +347,31 @@ curl -s -o /dev/null -w "%{http_code}\n" "https://<acak>.trycloudflare.com/inspe
 
 Fase dump bisa dijalankan banyak worker paralel. Aturan & jaminan:
 
-- **`--workers > 1` wajib Tor/proxy** (diblokir tanpa transport remote).
+- **`--workers > 1` wajib Tor/proxy** (diblokir tanpa transport remote). Paralel
+  = banyak request anonim; tanpa Tor/proxy itu cuma burst dari satu IP.
 - **Satu identitas per worker**: tiap worker punya circuit/exit/cookie/UA sendiri;
   dari sisi target terlihat seperti N pengunjung berbeda.
-- **Pretest per worker** (check.torproject.org, ipinfo.io, tls.browserleaks.com)
-  saat spawn; IP asli diambil sekali; gagal 3x → abort.
-- **Tiga jalur otomatis** per tabel: PK numerik → partisi paralel; PK lain →
-  keyset; tanpa PK → OFFSET.
-- **Resume**: checkpoint `_dumpster_done` (tabel PK) + `COUNT`/`MAX(pk)` (lainnya).
-  Aman di-Ctrl-C lalu dijalankan ulang.
-- **Writer tunggal**: semua tulis lewat satu koneksi DB → tak ada race.
+- **Pretest per worker versi RINGAN**: satu request ke check.torproject.org, yang
+  sudah memberi `IsTor` **dan** IP exit sekaligus — itulah gerbang anonimitas
+  sesungguhnya. Verifikasi JA3 identik untuk semua worker sehingga cukup sekali
+  di pretest global; menembak 3 situs × N worker berarti puluhan round-trip Tor
+  sebelum sebaris data pun diambil. IP asli diambil sekali secara global.
+  `--no-pretest` melewati gerbang global **dan** per-worker.
+- **Empat jalur otomatis** per tabel — lihat [dumpster.md §9](dumpster.md).
+  Yang penting untuk paralelisme: tabel ber-PK komposit kini dipartisi
+  (`key_range`), bukan lagi satu task per tabel.
+- **Resume**: `_dumpster_catalog` (discovery) + `_dumpster_done` /
+  `_dumpster_done_kv` (partisi). Aman di-Ctrl-C **maupun** mati paksa.
+- **Writer tunggal**: semua tulis lewat satu koneksi DB → tak ada race. Kegagalan
+  tulis langsung menghentikan seluruh worker (bukan menguras antrean diam-diam).
 
-Contoh: `TARIK_TOR=true python3 blind_dump_http.py --tor --workers 4 --db namadb --live`
+**Berapa worker?** Batas atasnya bukan jumlah circuit, melainkan **konkurensi
+server**: FastAPI menjalankan route sinkron lewat threadpool anyio yang defaultnya
+**40**. Di atas itu request mengantre di server berapa pun worker klien. 20-40
+masuk akal; 100 tak ada gunanya. Ingat juga memori ≈ `workers × --target-bytes ×
+overhead parsing JSON`.
+
+Contoh: `python3 blind_dump_http.py --tor --workers 30 --db namadb --live`
 
 ---
 

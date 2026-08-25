@@ -17,7 +17,7 @@ seeder/ --(skema+data acak)--> MariaDB(source) <--query-- service/(/tarik)
 |--------|-----|-------|
 | `seeder/`   | `seed_random.py`, `seed.sql` | Generate skema acak (jumlah tabel/kolom/relasi acak) lengkap dengan PK, UNIQUE, CHECK, FOREIGN KEY, index — lalu seed data acak. |
 | `service/`  | `app.py`, `cert.pem`, `key.pem` | Endpoint `POST /tarik` (FastAPI + uvicorn, HTTPS) yang mengeksekusi SQL ke MariaDB dan membalas JSON. |
-| `dumpster/` | `blind_dump_http.py`, `security.py` | **Dumpster** (`blind_dump_http.py`): hit endpoint + rekonstruksi seluruh DB tanpa tahu skema awal → tulis langsung ke MariaDB tujuan. Resume otomatis (rerun melanjutkan), Ctrl-C pause, `--fresh` untuk mulai bersih. **Layer security** (`security.py`): modul terpisah berisi proxy + UA rotation + jitter; dipakai opsional via `--secure`. |
+| `dumpster/` | `blind_dump_http.py`, `security.py`, `parallel.py`, `progress.py` | **Dumpster** (`blind_dump_http.py`): hit endpoint + rekonstruksi seluruh DB tanpa tahu skema awal → tulis langsung ke MariaDB tujuan. Resume otomatis (rerun melanjutkan), Ctrl-C pause, `--fresh` untuk mulai bersih. **Layer security** (`security.py`): proxy/Tor + TLS-impersonation + rotasi identitas + jitter — **aktif default**, opt-out `--no-secure`. **Paralel** (`parallel.py`): perencanaan partisi + mesin worker untuk `--workers N`. |
 
 Konfigurasi terpusat di **`.env`** (root) — endpoint, kredensial source &
 destination. Lihat `.env.example`. Loader `.env` minimal sudah tertanam di tiap
@@ -59,22 +59,32 @@ python3 seeder/seed_big.py --db seed_big_db --target-bytes 1000000000
 Baca sumber **hanya** lewat endpoint; tulis langsung ke DB tujuan (`DEST_DB_*`).
 
 ```bash
-./run_dump.sh --list                       # intip skema/tabel, tanpa nulis
-./run_dump.sh --db seed_big_db             # dump -> DEST_DB_NAME (.env)
-./run_dump.sh --db seed_big_db --dest-db salinan        # remap nama DB tujuan
-./run_dump.sh --db seed_big_db --fresh     # mulai bersih (DROP dest dulu)
-# manual setara: cd dumpster && python3 blind_dump_http.py --db seed_big_db
+# --- server sendiri di localhost (matikan security: Tor tak bisa localhost) ---
+cd dumpster
+python3 blind_dump_http.py --no-secure --list                 # intip, tanpa nulis
+python3 blind_dump_http.py --no-secure --db seed_big_db       # -> DEST_DB_NAME
+python3 blind_dump_http.py --no-secure --db seed_big_db --fresh   # mulai bersih
+
+# --- target REMOTE, anonim + paralel ---
+python3 blind_dump_http.py --endpoint https://target/tarik \
+    --db namadb --dest-db salinan \
+    --tor --rotate-every 0 --jitter 0,0 \
+    --workers 30 --batch 40000 --target-bytes 4000000 --timeout 45 \
+    --verify --live
 ```
 
-- **Resume**: kalau koneksi putus / di-pause, jalankan **perintah yang sama lagi** —
-  lanjut otomatis dari baris terakhir (offset diturunkan dari `COUNT(*)` dest).
+- **Resume**: kalau koneksi putus / di-pause, jalankan **perintah yang sama lagi**.
+  Discovery disimpan di `_dumpster_catalog` (per tabel, tahan mati paksa) dan
+  partisi yang selesai dicatat di `_dumpster_done`/`_dumpster_done_kv`.
 - **Pause**: tekan **Ctrl-C** → batch berjalan diselesaikan lalu berhenti; rerun = lanjut.
-- **Progress bar** tampil di terminal (per-tabel + overall, rows/s, ETA).
-- Verifikasi hasil: bandingkan `COUNT(*)` sumber vs tujuan.
+- **Progress berbasis byte** (posisi, kecepatan unduh nyata, ETA), bukan jumlah baris.
+- **Paralel**: `--workers N` (wajib Tor/proxy). Tabel dipartisi otomatis.
+- Verifikasi hasil: bandingkan `COUNT(*)` atau `BIT_XOR(CRC32(...))` sumber vs tujuan.
 
-`run_dump.sh` otomatis memastikan service hidup dan memakai `--db` dari `.env`
-bila tak disebut; argumen lain diteruskan apa adanya ke dumper. Detail opsi:
-[docs/dumpster.md](docs/dumpster.md).
+`run_dump.sh` memakai `--db` dari `.env` bila tak disebut, tapi ia memanggil
+`python3` **sistem** dan mensyaratkan service lokal hidup — jadi untuk
+virtualenv atau target remote, panggil `blind_dump_http.py` langsung. Detail
+opsi: [docs/dumpster.md](docs/dumpster.md).
 
 ## Catatan komponen
 
@@ -92,11 +102,14 @@ bila tak disebut; argumen lain diteruskan apa adanya ke dumper. Detail opsi:
 ### dumpster/
 **`blind_dump_http.py` (dumpster)** — baca DB **hanya** lewat `/tarik`; rekonstruksi literal SQL dari `DATA_TYPE` kolom. Saat remap nama DB, qualifier db sumber di DDL di-strip (seperti mysqldump).
 - **Tujuan tulis:** MariaDB destination (`DEST_DB_*` di `.env`), butuh `pymysql`. Resume otomatis; `--fresh` untuk DROP dest sebelum dump.
-- Opsi CLI: `--endpoint`/`--url`, `--db`, `--dest-db`, `--list`, `--batch N`, `--no-create`, `--include-system`, `--verify`, `--fresh`.
+- Ikut men-dump **stored routine** (`FUNCTION`/`PROCEDURE`) sebelum view, dengan `DEFINER` di-strip — view yang memanggil stored function butuh ini.
+- Opsi CLI: `--endpoint`/`--url`, `--db`, `--dest-db`, `--list`, `--batch N` (langit-langit), `--target-bytes N` (sasaran payload), `--key-cap N`, `--workers N`, `--live`, `--rediscover`, `--no-create`, `--include-system`, `--verify`, `--fresh`.
 
-**`security.py` (layer security — modul terpisah)** — transport pluggable (urllib+PySocks / **curl_cffi**) + proxy/**Tor** + rotasi UA + jitter. **Opsional**: dumpster jalan tanpa layer ini secara default.
-- Aktifkan: `--secure` (atau otomatis bila `--proxy`/`--tor`/`--impersonate`/`--jitter` diberikan). Paksa nonaktif: `--no-secure`.
-- Opsi: `--tor` (Tor SOCKS 9050), `--impersonate chrome124` (TLS-impersonation), `--proxy socks5h://host:port`, `--jitter min,max`, `--no-rotate-ua`, `--seed N`, `--debug`, `--secure --anon-selftest`.
+**`security.py` (layer security — modul terpisah)** — transport pluggable (**curl_cffi** default / urllib+PySocks) + proxy/**Tor** + rotasi identitas + jitter. **AKTIF secara default.**
+- Matikan: `--no-secure` (untuk server sendiri di localhost — Tor tak bisa localhost).
+- Transport default `curl_cffi` profil `chrome`: koneksi keep-alive + gzip + JA3 browser. Terukur ~2-4x lebih cepat per request lewat Tor dibanding urllib. Paksa urllib: `--impersonate off`.
+- **Pretest anonimitas** jalan sebelum menyentuh endpoint; gagal → dump dibatalkan. Mencoba 3 exit node berbeda dulu.
+- Opsi: `--tor` (Tor SOCKS 9050), `--impersonate chrome|tor145|off`, `--proxy socks5h://host:port`, `--jitter min,max`, `--rotate-every N`, `--seed N`, `--debug`, `--anon-selftest`.
 - Env (`.env`): `TARIK_TOR`, `TARIK_IMPERSONATE`, `TARIK_PROXY`, `TARIK_JITTER_MIN/MAX`, `TARIK_ROTATE_UA`, `TARIK_USER_AGENTS`, `TARIK_HEADERS`.
 - Dependency: `python3-socks` (proxy urllib), `tor` (apt), `curl_cffi` (`pip install --break-system-packages curl_cffi`).
 
@@ -107,14 +120,15 @@ bila tak disebut; argumen lain diteruskan apa adanya ke dumper. Detail opsi:
 | TLS JA3 | **curl_cffi** impersonate | `d39e1be…` (python) | `54525eaa…` (Chrome) |
 | Header | curl_cffi (header browser) | `identity`, no sec-ch-ua | `gzip,…`, `sec-ch-ua` ada |
 
-⚠️ **Tor TIDAK bisa menjangkau localhost** — hanya untuk endpoint REMOTE publik. Untuk dump endpoint lokal pakai `--impersonate` saja.
+Kolom "Tanpa" = jalur `--no-secure`/`--impersonate off`. Default sudah menutup
+layer TLS & header; layer IP butuh `--tor`/`--proxy`.
+
+⚠️ **Tor TIDAK bisa menjangkau localhost** — hanya untuk endpoint REMOTE publik.
+Untuk endpoint lokal pakai `--no-secure`.
 
 ```bash
-python3 blind_dump_http.py --db seed_random_db                       # TANPA security
-python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db   # JA3 Chrome (lokal OK)
-python3 blind_dump_http.py --tor --impersonate chrome124 --endpoint https://target/tarik --db X  # full anon (remote)
 python3 tools/anon_check.py --mode plain         # uji fingerprint; bandingkan:
-TARIK_TOR=true TARIK_IMPERSONATE=chrome124 python3 tools/anon_check.py --mode secure
+TARIK_TOR=true python3 tools/anon_check.py --mode secure
 ```
 
 ## Konfigurasi (.env)

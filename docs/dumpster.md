@@ -1,8 +1,9 @@
 # Dumpster — `dumpster/blind_dump_http.py`
 
 Blind dumper: rekonstruksi **seluruh database** dari nol (tak tahu skema apa pun),
-**hanya** lewat endpoint `/tarik`, lalu tulis ke **MariaDB tujuan**. Bisa jalan
-**tanpa** maupun **dengan** layer security.
+**hanya** lewat endpoint `/tarik`, lalu tulis ke **MariaDB tujuan**. Layer
+security **aktif secara default**; matikan dengan `--no-secure` untuk server
+sendiri di localhost.
 
 > Layer security didokumentasikan terpisah: [security-layer.md](security-layer.md).
 > Dokumen ini fokus ke dumpster & cara pakainya.
@@ -14,18 +15,30 @@ Blind dumper: rekonstruksi **seluruh database** dari nol (tak tahu skema apa pun
 1. **Discovery** (semua via `information_schema`, dikirim sebagai SQL ke `/tarik`):
    - database → `schemata`
    - tabel + view → `tables`
-   - kolom + `DATA_TYPE` → `columns`
+   - kolom + `DATA_TYPE` → `columns` (satu request untuk seluruh DB)
    - primary key → `statistics` (untuk paginasi stabil)
-2. **DDL**: `SHOW CREATE TABLE/VIEW` apa adanya (index, FK, CHECK ikut). Qualifier
+   - `AVG_ROW_LENGTH` + `DATA_LENGTH` → `tables` (ukuran batch & progres byte)
+   - stored routine → `routines`
+2. **Katalog**: hasil discovery (jumlah baris eksak, ukuran, kolom PK terdepan,
+   batas partisi) disimpan di tabel `_dumpster_catalog` pada **db tujuan**,
+   **satu baris per tabel, langsung setelah tabel itu selesai**. Run berikutnya
+   memakai ulang katalog dan hanya men-discovery tabel yang belum ada di sana —
+   jadi proses yang mati di tengah tak membuang kerja yang sudah selesai.
+   Sumber diasumsikan **statis**; `--rediscover` memaksa discovery ulang.
+3. **DDL**: `SHOW CREATE TABLE/VIEW` apa adanya (index, FK, CHECK ikut). Qualifier
    db sumber di-strip (mis. `` `seed_random_db`.`latest` `` → `` `latest` ``) agar
-   objek mendarat di db tujuan saat di-remap — seperti `mysqldump`.
-3. **Data**: `SELECT … LIMIT/OFFSET` per batch. Endpoint mengembalikan JSON
-   (tipe sudah di-convert: datetime→ISO, Decimal→number, biner→`0x…`hex), jadi
-   literal SQL **direkonstruksi** dari `DATA_TYPE` kolom.
-4. **Tulis** ke sink: MariaDB tujuan.
+   objek mendarat di db tujuan saat di-remap — seperti `mysqldump`. Klausa
+   `DEFINER=user@host` juga dibuang (user sumber biasanya tak ada di tujuan).
+4. **Stored routine** (`FUNCTION`/`PROCEDURE`) dibuat **sebelum view**: view yang
+   memanggil stored function tak bisa dibuat kalau fungsinya belum ada.
+5. **Data**: tiap tabel masuk salah satu dari empat jalur (lane) — lihat §9.
+   Endpoint mengembalikan JSON (tipe sudah di-convert: datetime→ISO,
+   Decimal→number, biner→`0x…`hex), jadi literal SQL **direkonstruksi** dari
+   `DATA_TYPE` kolom.
+6. **Tulis** ke sink: MariaDB tujuan, lewat **satu** writer thread.
 
 Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
-`curl_cffi`/`python3-socks` hanya bila layer security dipakai.
+`curl_cffi` untuk transport cepat (default), `python3-socks` untuk jalur urllib.
 
 ---
 
@@ -42,18 +55,58 @@ Hanya butuh stdlib untuk inti; `pymysql` untuk menulis ke MariaDB tujuan;
 | `--include-system` | ikutkan `mysql`/`sys`/dll | off |
 | `--list` | list saja, tanpa dump | — |
 | `--no-create` | jangan keluarkan DDL `CREATE` | off |
-| `--batch N` | baris per `INSERT`/halaman | 10000 |
+| `--batch N` | **batas atas** baris per request | 10000 |
+| `--target-bytes N` | sasaran ukuran payload per request (byte); 0 = matikan | 4000000 |
+| `--key-cap N` | maks nilai kunci berbeda yang dienumerasi untuk memparalelkan tabel ber-PK komposit | 10000 |
+
+**`--batch` vs `--target-bytes`.** Yang menyebabkan timeout adalah **byte**,
+bukan jumlah baris: satu angka baris yang sama menghasilkan payload 100x berbeda
+antara tabel sempit dan tabel lebar. Jadi ukuran nyata diturunkan **per tabel**
+dari `AVG_ROW_LENGTH`, lalu dikoreksi dari byte respons yang benar-benar
+diterima. `--batch` hanya langit-langit — pengaman untuk tabel yang begitu
+sempit sampai 4 MB berarti jumlah baris tak masuk akal.
+
+| avg_row_len | batch awal (target 4 MB, ceiling 40000) | yang mengikat |
+|---|---|---|
+| 100 B | 40 000 | `--batch` |
+| 1 100 B | 3 636 | `--target-bytes` |
+| 4 096 B | 976 | `--target-bytes` |
+
+Saat request timeout, ukuran **dibagi dua** dan dicoba lagi; setelah sukses
+beruntun ia tumbuh kembali pelan-pelan, tak pernah melewati `--batch`.
 
 ### Destination (tujuan tulis)
 | Flag | Arti | Default |
 |------|------|---------|
 | `--dest-db NAMA` | nama db tujuan (remap) | `DEST_DB_NAME` |
 | `--fresh` | DROP DATABASE tujuan dulu (mulai bersih, bukan resume) | off (resume) |
+| `--rediscover` | abaikan `_dumpster_catalog`, discovery ulang | off |
 
-### Security (opsional) — lihat [security-layer.md](security-layer.md)
-`--secure`, `--no-secure`, `--tor`, `--tor-port N`, `--impersonate chrome124`,
-`--proxy socks5h://…`, `--jitter min,max`, `--no-rotate-ua`, `--seed N`,
-`--debug`, `--anon-selftest`.
+### Paralel
+| Flag | Arti | Default |
+|------|------|---------|
+| `--workers N` | jumlah worker paralel di fase dump. **>1 wajib Tor/proxy** | 1 |
+| `--live` | dashboard multi-worker (progres byte, kecepatan, ETA) | off |
+
+### Diagnostik & transcript
+| Flag | Arti | Default |
+|------|------|---------|
+| `--timeout N` | timeout per-request, detik | 60 |
+| `--retries N` | percobaan ULANG untuk kegagalan transient (bukan timeout — lihat §7c) | 2 |
+| `--retry-wait N` | backoff dasar antar percobaan (×nomor percobaan) | 3 |
+| `--no-rotate-on-retry` | jangan ganti identitas saat retry | off |
+| `--log-file PATH` | transcript JSONL semua request/response | auto `dump_http_<ts>.jsonl` |
+| `--no-log-file` | matikan transcript | off |
+| `--log-max-resp N` | batas char response yang ditulis (0 = tanpa batas) | 100000 |
+| `--anon-selftest-live` | pretest anonimitas nyata lalu keluar | — |
+
+Transcript mencatat `latency_s` **dan** `resp_bytes` per request, jadi throughput
+nyata bisa dihitung langsung dari file itu tanpa instrumentasi tambahan.
+
+### Security (AKTIF default) — lihat [security-layer.md](security-layer.md)
+`--no-secure` (matikan), `--tor`, `--tor-port N`, `--impersonate chrome|tor145|off`,
+`--proxy socks5h://…`, `--jitter min,max`, `--rotate-every N`, `--seed N`,
+`--debug`, `--anon-selftest`, `--no-pretest`, `--force`.
 
 ---
 
@@ -69,39 +122,43 @@ Dibaca otomatis dari root proyek (loader stdlib; env shell tetap menang).
 
 ---
 
-## 4. Cara pakai — TANPA layer security (default)
+## 4. Cara pakai — target lokal / tepercaya (`--no-secure`)
 
-Transport polos: koneksi langsung, header minimal (server target melihat
-`User-Agent: Python-urllib/3.x`). Cocok untuk target lokal/tepercaya.
+Layer security **AKTIF secara default** (lihat §5). Untuk server sendiri di
+localhost, matikan dengan `--no-secure`: Tor tak bisa menjangkau `localhost`, dan
+pretest anonimitas akan (dengan benar) menggagalkan run tanpa proxy.
 
 ```bash
 cd dumpster
 
 # intip: ada database/tabel apa (tanpa menulis apa pun)
-python3 blind_dump_http.py --list
+python3 blind_dump_http.py --no-secure --list
 
 # dump satu db -> tulis LANGSUNG ke MariaDB tujuan (DEST_DB_* di .env)
-python3 blind_dump_http.py --db seed_random_db
+python3 blind_dump_http.py --no-secure --db seed_random_db
 
 # mulai bersih (DROP dest dulu, bukan resume)
-python3 blind_dump_http.py --db seed_random_db --fresh
+python3 blind_dump_http.py --no-secure --db seed_random_db --fresh
 
-# dump semua database non-sistem
-python3 blind_dump_http.py
-
-# remap nama db tujuan, naikkan batch, skip DDL
-python3 blind_dump_http.py --db seed_random_db --dest-db salinan --batch 20000 --no-create
+# remap nama db tujuan, naikkan langit-langit batch, skip DDL
+python3 blind_dump_http.py --no-secure --db seed_random_db \
+    --dest-db salinan --batch 20000 --no-create
 ```
 
-Baris status saat dump menampilkan `Security : tidak (langsung)`.
+Baris status saat dump menampilkan `Security : tidak (koneksi langsung)`.
 
 ---
 
-## 5. Cara pakai — DENGAN layer security
+## 5. Cara pakai — DENGAN layer security (default)
 
-Aktif otomatis bila salah satu flag security diberikan (`--secure`, `--tor`,
-`--impersonate`, `--proxy`, `--jitter`, `--no-rotate-ua`), atau paksa dengan
-`--secure`. Paksa nonaktif walau env terisi: `--no-secure`.
+Layer security **menyala secara default**; `--secure` dipertahankan hanya untuk
+kompatibilitas dan tak melakukan apa-apa. Paksa nonaktif: `--no-secure`.
+
+Transport default adalah **curl_cffi** dengan profil `chrome` (bukan urllib),
+karena urllib membuka TCP+TLS BARU tiap request — di atas Tor itu berarti stream
+baru + handshake 3-hop setiap kali. Diukur: ~0.5-1.7 dtk/request lewat curl_cffi
+vs ~3.3-4.9 dtk lewat urllib. curl_cffi juga menangani gzip otomatis dan menutup
+layer JA3 sekaligus. Paksa urllib dengan `--impersonate off`.
 
 ```bash
 cd dumpster
@@ -118,8 +175,8 @@ python3 blind_dump_http.py --tor --impersonate chrome124 --verify \
 python3 blind_dump_http.py --proxy socks5h://127.0.0.1:1080 --jitter 0.3,1.5 \
     --db seed_random_db
 
-# (d) UA rotation saja (urllib), tanpa proxy
-python3 blind_dump_http.py --secure --db seed_random_db
+# (d) paksa transport urllib (lebih lambat; hanya untuk debug)
+python3 blind_dump_http.py --impersonate off --db seed_random_db
 
 # (e) intip konfigurasi security tanpa mengirim apa pun
 python3 blind_dump_http.py --tor --impersonate chrome124 --anon-selftest
@@ -128,8 +185,9 @@ python3 blind_dump_http.py --tor --impersonate chrome124 --anon-selftest
 python3 blind_dump_http.py --impersonate chrome124 --db seed_random_db --debug
 ```
 
-Baris status menampilkan `Security : AKTIF`. Konfigurasi default bisa juga
-ditaruh di `.env` (`TARIK_TOR`, `TARIK_IMPERSONATE`, …) lalu cukup `--secure`.
+Baris status menampilkan `Security : AKTIF (Tor, curl_cffi (impersonate=chrome))`.
+Kalau tak ada proxy, baris itu berbunyi `TANPA proxy — IP ASLI terlihat target`.
+Konfigurasi default bisa ditaruh di `.env` (`TARIK_TOR`, `TARIK_IMPERSONATE`, …).
 
 > ⚠️ **Tor tidak menjangkau `localhost`.** `--tor` hanya untuk endpoint **remote
 > publik**. Untuk endpoint lokal, pakai `--impersonate` saja.
@@ -142,39 +200,77 @@ Dari root proyek (memastikan service hidup + memakai `--db` dari `.env` bila tak
 disebut; argumen diteruskan apa adanya ke dumper):
 
 ```bash
-./run_dump.sh                       # tanpa security -> MariaDB tujuan (resume-safe)
 ./run_dump.sh --list                # intip
 ./run_dump.sh --fresh               # mulai bersih (DROP dest)
-./run_dump.sh --impersonate chrome124   # dengan security
 ```
+
+> ⚠️ `run_dump.sh` memanggil `python3` SISTEM dan mensyaratkan service lokal
+> hidup di `PORT`. Kalau dependency ada di virtualenv, atau targetnya remote,
+> panggil langsung: `cd dumpster && ../.venv/bin/python blind_dump_http.py …`
 
 ---
 
 ## 7. Output
 
 - **MariaDB tujuan**: koneksi di-set `SET FOREIGN_KEY_CHECKS=0`. Untuk tiap db:
-  `CREATE DATABASE IF NOT EXISTS <target>` + `USE`, lalu per objek
-  `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` (idempotent, **tanpa
-  DROP per objek**) diikuti `INSERT` data. `target` = `--dest-db` atau nama db
-  sumber. Default **resume-safe** (tidak menghapus data lama); `--fresh` =
-  `DROP DATABASE` tujuan dulu untuk mulai dari nol.
+  `CREATE DATABASE IF NOT EXISTS <target>` + `USE`, lalu stored routine, tabel,
+  view (`CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` — idempotent,
+  **tanpa DROP per objek**), diikuti `INSERT` data. `target` = `--dest-db` atau
+  nama db sumber. Default **resume-safe**; `--fresh` = `DROP DATABASE` dulu.
+- **Tabel bookkeeping** milik dumpster (di-skip saat discovery, prefix
+  `_dumpster`):
+
+| Tabel | Isi |
+|---|---|
+| `_dumpster_catalog` | hasil discovery per tabel (baris, ukuran, batas partisi) |
+| `_dumpster_done` | jendela PK (`lo`/`hi` integer) yang sudah selesai |
+| `_dumpster_done_kv` | potongan nilai kunci yang sudah selesai (lane `key_range`) |
 
 ---
 
 ## 7b. Progress, resume & pause (sink MariaDB)
 
-- **Progress**: bar per-tabel + overall (rows, %, rows/s, ETA) ke stderr; saat
-  non-TTY (background/log/pipe) otomatis jadi baris berkala.
-- **Resume**: offset lanjut diturunkan dari `COUNT(*)` dest — tabel dilewati bila
-  `COUNT dest == COUNT sumber`. Jalankan ulang perintah yang sama untuk lanjut.
-  Tanpa file checkpoint; aman dari baris dobel (tiap batch = 1 INSERT atomik).
+- **Progress dihitung dari BYTE, bukan baris.** 271 juta baris tak berarti apa-apa
+  bagi operator, dan baris bisa berbeda ukuran sampai 100x sehingga persentase
+  berbasis baris menyesatkan. Penyebutnya `SUM(DATA_LENGTH)` dari discovery:
+
+  ```
+   overall  █░░░░░░░░░░░░░░  2.0GB/24.0GB  8%   10.2MB/s wire  ETA 1h50m
+   in-flight 5   retries 0   deferred 0   rows 23.11M/271.72M
+  ```
+
+  Dua angka byte sengaja **tidak** dicampur: posisi memakai byte **sumber**
+  (`DATA_LENGTH`), kecepatan memakai byte **kawat** (JSON nyata di jaringan,
+  biasanya jauh lebih besar). Non-TTY → baris berkala tiap 5 detik.
+- **Resume** bertingkat, semuanya idempotent:
+  - `_dumpster_catalog` → discovery dilewati (per tabel; lihat §1)
+  - `_dumpster_done` / `_dumpster_done_kv` → partisi selesai dilewati
+  - lane keyset/offset → lanjut dari `MAX(pk)` / `COUNT(*)` di tujuan
+  Jalankan ulang perintah yang **sama** untuk melanjutkan.
 - **Pause**: Ctrl-C → selesaikan batch berjalan lalu berhenti (exit 130); rerun =
-  lanjut. Ctrl-C kedua = abort segera (batch in-flight, resume tetap aman karena
-  offset diturunkan dari COUNT(*) dest).
-- **Mulai bersih**: `--fresh` (DROP DATABASE tujuan dulu).
-- **Batch**: default `--batch 10000` (kompromi biaya OFFSET vs memori response).
+  lanjut. Ctrl-C kedua = abort segera; resume tetap aman.
+- **Mati paksa (SIGKILL) juga aman**: katalog ditulis per tabel, checkpoint
+  ditulis setelah data commit, dan semua INSERT partisi memakai `INSERT IGNORE`.
 - Syarat resume benar: data sumber **statis** + `ORDER BY` deterministik
-  (PK → else semua kolom). Hanya berlaku untuk sink MariaDB.
+  (PK → else semua kolom).
+
+---
+
+## 7c. Timeout & ukuran batch adaptif
+
+Kegagalan transient **tidak** diperlakukan sama:
+
+| Kegagalan | Reaksi |
+|---|---|
+| **timeout** | payload kebesaran → batch dibagi dua, identitas & circuit **tetap** |
+| **koneksi putus** | socket baru, identitas & circuit **tetap** |
+| **HTTP 4xx/5xx** | fatal, tidak di-retry (jawaban nyata server = bug) |
+| gagal berulang | baru rotasi identitas |
+
+Mengulang SQL yang sama setelah timeout hanya membakar timeout berikutnya, dan
+membuang circuit yang sehat justru memperlambat. Untuk lane `pk_range`/`key_range`
+"mengecilkan batch" berarti **membelah partisi**, karena partisi adalah satuan
+checkpoint; tiap belahan dicatat sendiri.
 
 ---
 
@@ -193,12 +289,42 @@ disebut; argumen diteruskan apa adanya ke dumper):
 
 ---
 
+## 9. Empat jalur (lane) per tabel
+
+Lane menentukan seberapa paralel sebuah tabel bisa dikerjakan. Dipilih otomatis
+saat discovery — **tanpa asumsi apa pun tentang skema target**:
+
+| Lane | Syarat | Paralel dalam-tabel? |
+|---|---|---|
+| `pk_range` | PK satu kolom & numerik | ya — rentang PK dibagi jendela |
+| `key_range` | PK komposit / non-numerik, dan nilai kunci terdepan bisa dienumerasi (≤ `--key-cap`) | ya — daftar nilai dibagi potongan |
+| `keyset` | PK ada tapi nilai kunci terlalu banyak untuk dienumerasi | **tidak** — 1 task/tabel |
+| `offset` | tanpa PK sama sekali | **tidak** — 1 task/tabel |
+
+`key_range` menemukan batas partisinya saat runtime dengan satu request
+berbatas: `SELECT DISTINCT <pk_terdepan> … LIMIT key_cap+1` (loose index scan,
+murah berapa pun besar tabelnya). Kalau kardinalitasnya melebihi cap, tabel itu
+**mundur ke `keyset` dan dilaporkan**, bukan diam-diam.
+
+Baris rencana sebelum dump dimulai memberi tahu seberapa paralel run ini:
+
+```
+1200 task dari 64 tabel key_range=1180, keyset=18, offset=2 — 20 tabel TIDAK paralel
+```
+
+`keyset` besar → naikkan `--key-cap`. Tanpa lane `key_range`, tabel ber-PK
+komposit hanya dapat SATU task, jadi worker lain kehabisan kerja lalu **keluar**
+(slot yang tampak `idle` di dashboard adalah worker yang sudah selesai & mati).
+
+---
+
 ## Ringkas
 
-| | Tanpa security | Dengan security |
+| | `--no-secure` | Default (security aktif) |
 |---|---|---|
-| Transport | urllib langsung | urllib+PySocks **atau** curl_cffi |
-| Server lihat UA | `Python-urllib/3.x` | browser (rotasi / impersonate) |
-| IP | asli | exit Tor/proxy (bila remote) |
-| JA3 | python | Chrome (bila `--impersonate`) |
-| Aktivasi | default | `--secure`/`--tor`/`--impersonate`/… |
+| Transport | urllib langsung | curl_cffi (keep-alive + gzip) |
+| Server lihat UA | `Python-urllib/3.x` | browser (impersonate `chrome`) |
+| IP | asli | exit Tor/proxy (bila `--tor`/`--proxy`) |
+| JA3 | python | Chrome |
+| Pretest anonimitas | tidak | ya (3x ganti exit sebelum menyerah) |
+| `--workers > 1` | diblokir | boleh (wajib Tor/proxy) |
