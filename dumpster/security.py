@@ -65,8 +65,10 @@ import os
 import re
 import sys
 import ssl
+import gzip
 import json
 import time
+import zlib
 import random
 import socket
 import warnings
@@ -120,6 +122,68 @@ DEFAULT_UA_POOL = [
 
 TOR_DEFAULT = "socks5h://127.0.0.1:9050"
 TOR_CONTROL_DEFAULT = "127.0.0.1:9051"
+
+# Nilai TARIK_IMPERSONATE yang berarti "matikan curl_cffi, pakai urllib polos".
+IMPERSONATE_OFF = {"off", "none", "no", "0", "false", "urllib"}
+# Profil default. Alias (bukan versi pin) supaya tak pernah basi/invalid.
+#
+# 'tor145' sempat dipakai sebagai default khusus Tor — secara teori menyatu
+# lebih baik (JA3 Chrome yang keluar dari exit node Tor itu kombinasi anomali).
+# DIUKUR di sini, profil itu gagal TLS secara INTERMITEN persis di
+# check.torproject.org, URL yang dipakai pretest — dan pretest yang gagal
+# menggugurkan worker. 'chrome' 21/21 sukses pada pengukuran yang sama, jadi
+# reliabilitas gerbang anonimitas menang. 'tor145' tetap bisa dipilih eksplisit.
+DEFAULT_PROFILE = "chrome"
+
+_CURL_AVAILABLE = None
+
+
+def curl_cffi_available():
+    """True bila curl_cffi bisa diimpor. Dicache — impor dicoba sekali saja."""
+    global _CURL_AVAILABLE
+    if _CURL_AVAILABLE is None:
+        try:
+            import curl_cffi.requests  # noqa: F401
+            _CURL_AVAILABLE = True
+        except ImportError:
+            _CURL_AVAILABLE = False
+    return _CURL_AVAILABLE
+
+
+def resolve_impersonate(explicit, curl_available, is_tor=False):
+    """Pilih profil TLS-impersonation.
+
+    curl_cffi adalah transport CEPAT (libcurl -> koneksi keep-alive + gzip
+    otomatis); urllib membuka TCP+TLS BARU tiap request, yang di atas Tor
+    berarti stream baru + handshake 3-hop tiap kali. Karena itu impersonation
+    kini DEFAULT, bukan opt-in — dan sekaligus menutup layer JA3.
+
+    Kembalikan None (=> urllib) hanya bila curl_cffi tak ada, atau operator
+    sengaja mematikannya lewat TARIK_IMPERSONATE=off.
+    """
+    if explicit and str(explicit).strip().lower() in IMPERSONATE_OFF:
+        return None
+    if explicit:
+        return explicit
+    if not curl_available:
+        return None
+    return DEFAULT_PROFILE
+
+
+def close_session(sess):
+    """Tutup sesi beserta socket keep-alive-nya, bila transport mendukung.
+    Wajib saat rotasi identitas: koneksi yang masih menganggur dari identitas
+    lama bisa dipakai ulang -> dua 'identitas' mendarat di exit node yang sama
+    dan bisa dikorelasikan."""
+    if sess is None:
+        return
+    closer = getattr(sess, "close", None)
+    if closer is None:
+        return
+    try:
+        closer()
+    except Exception:  # noqa: BLE001 — penutupan best-effort
+        pass
 
 _PROXY_SCHEMES = {
     # scheme : (socks_type_name, remote_dns)
@@ -275,21 +339,68 @@ def plain_opener(verify=True):
         urllib.request.HTTPSHandler(context=ctx))
 
 
+def _content_encoding(resp):
+    """Ambil Content-Encoding dari respons urllib (atau HTTPError)."""
+    hdrs = getattr(resp, "headers", None)
+    if hdrs is None:
+        return None
+    try:
+        return hdrs.get("Content-Encoding")
+    except AttributeError:
+        return None
+
+
+def _decode_body(raw, encoding):
+    """Dekompres body sesuai Content-Encoding lalu decode UTF-8.
+    Header yang bohong/rusak tidak fatal — kembalikan byte apa adanya."""
+    enc = (encoding or "").strip().lower()
+    if enc in ("gzip", "x-gzip"):
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error):
+            pass
+    elif enc == "deflate":
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            try:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)   # deflate mentah
+            except zlib.error:
+                pass
+    return raw.decode("utf-8", "replace")
+
+
 class UrllibSession:
-    """Transport urllib (opsional lewat SOCKS handlers). Tanpa cookie jar."""
+    """Transport urllib (opsional lewat SOCKS handlers). Tanpa cookie jar.
+
+    CATATAN KECEPATAN: urllib tidak menyatukan koneksi — tiap request buka
+    TCP+TLS baru (di atas Tor: stream baru + handshake 3-hop). Ini jalur
+    FALLBACK; jalur cepat adalah CurlCffiSession. Lihat resolve_impersonate().
+    """
     def __init__(self, opener):
         self.opener = opener
         self.kind = "urllib"
 
     def request(self, method, url, data=None, headers=None, timeout=60):
+        hdrs = dict(headers or {})
+        # Tawar kompresi bila caller belum menentukan. Gratis kalau server tak
+        # mendukung; hemat besar kalau mendukung (JSON baris DB sangat mampat).
+        if not any(k.lower() == "accept-encoding" for k in hdrs):
+            hdrs["Accept-Encoding"] = "gzip, deflate"
         req = urllib.request.Request(
-            url, data=data, headers=headers or {}, method=method)
+            url, data=data, headers=hdrs, method=method)
         try:
             with self.opener.open(req, timeout=timeout) as r:
                 return (getattr(r, "status", 200),
-                        r.read().decode("utf-8", "replace"))
+                        _decode_body(r.read(), _content_encoding(r)))
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", "replace")
+            return e.code, _decode_body(e.read(), _content_encoding(e))
+
+    def close(self):
+        try:
+            self.opener.close()
+        except Exception:  # noqa: BLE001 — best-effort
+            pass
 
 
 class CurlCffiSession:
@@ -309,6 +420,12 @@ class CurlCffiSession:
         r = self.s.request(method, url, data=data, headers=headers,
                            timeout=timeout)
         return r.status_code, r.text
+
+    def close(self):
+        try:
+            self.s.close()
+        except Exception:  # noqa: BLE001 — best-effort
+            pass
 
 
 def plain_session(verify=True):
@@ -373,17 +490,24 @@ class SecurityLayer:
         self.jitter = jitter
         self.jitter_dist = jitter_dist
         self.extra_headers = dict(extra_headers or {})
+        self.is_tor = is_tor
         # impersonate_pool: daftar profil curl_cffi untuk dirotasi per identitas
         # (UA + JA3 berganti BERBARENGAN & tetap konsisten). impersonate =
         # profil aktif saat ini (diambil dari pool bila ada).
         self.impersonate_pool = list(impersonate_pool) if impersonate_pool else None
-        self.impersonate = (impersonate
-                            or (self.impersonate_pool[0]
-                                if self.impersonate_pool else None))
+        _explicit = (impersonate
+                     or (self.impersonate_pool[0]
+                         if self.impersonate_pool else None))
+        # Impersonation kini DEFAULT (bukan opt-in): curl_cffi memberi koneksi
+        # keep-alive + gzip, sekaligus menutup layer JA3. Lihat
+        # resolve_impersonate() untuk alasannya.
+        self.impersonate = resolve_impersonate(
+            _explicit, curl_available=curl_cffi_available(), is_tor=is_tor)
+        if self.impersonate is None:
+            self.impersonate_pool = None    # 'off' mematikan pool juga
         self.rng = rng or random.Random()
         self.debug = debug
         self.verify = verify
-        self.is_tor = is_tor
         # stream isolation: default aktif bila Tor (Tor menerima user SOCKS apa
         # pun untuk IsolateSOCKSAuth). Untuk SOCKS non-Tor, default mati supaya
         # creds palsu tak bikin auth gagal.
@@ -400,6 +524,10 @@ class SecurityLayer:
         self._identity_n = 0
         self._session = None
         self._current_ua = None
+        # URL proxy identitas aktif (sudah termasuk kredensial SOCKS untuk
+        # stream isolation). Disimpan supaya reset_connection() bisa membangun
+        # socket baru di CIRCUIT YANG SAMA.
+        self._current_proxy = None
 
         if (self.rotate_ua and not self.impersonate
                 and not self.rotate_every and not self.isolate_streams):
@@ -438,6 +566,7 @@ class SecurityLayer:
         Untuk alur yang merotasi identitas, pakai fetch() / new_identity()."""
         verify = self.verify if verify is None else verify
         self._current_ua = self._pick_ua()
+        self._current_proxy = self.proxy_url
         self._session = self._build_session(self.proxy_url, verify)
         return self._session
 
@@ -472,6 +601,9 @@ class SecurityLayer:
 
         # build session; bila profil impersonate tak didukung curl_cffi versimu,
         # coba profil lain di pool (sekali) daripada crash di tengah dump.
+        # Sesi LAMA ditutup hanya SETELAH yang baru jadi — kalau build gagal,
+        # kita masih pegang sesi yang berfungsi.
+        previous = self._session
         try:
             self._session = self._build_session(proxy, verify)
         except Exception as e:  # noqa: BLE001
@@ -484,9 +616,28 @@ class SecurityLayer:
                 self._session = self._build_session(proxy, verify)
             else:
                 raise
+        self._current_proxy = proxy
+        if previous is not self._session:
+            close_session(previous)
         prof = f" profil={self.impersonate}" if self.impersonate else ""
         self._log(f"identitas #{self._identity_n} via {proxy}{prof} "
                   f"(ua={self._current_ua[:30]!r})")
+        return self._session
+
+    def reset_connection(self, verify=None):
+        """Socket + TLS baru TANPA ganti identitas: kredensial SOCKS (jadi juga
+        circuit Tor), cookie jar, UA, dan profil impersonate dipertahankan.
+
+        Dipakai saat koneksi keep-alive mati di tengah jalan. Membuang circuit
+        yang sehat dalam situasi itu justru memperlambat — membangun circuit
+        baru jauh lebih mahal daripada membuka ulang satu stream."""
+        verify = self.verify if verify is None else verify
+        if self._session is None:
+            return self.new_identity(verify)
+        previous = self._session
+        self._session = self._build_session(self._current_proxy, verify)
+        close_session(previous)
+        self._log("koneksi dibangun ulang (identitas & circuit tetap)")
         return self._session
 
     def _ensure_session(self, verify=None):
@@ -635,10 +786,18 @@ class SecurityLayer:
         return "\n".join(lines)
 
     # --- self-test NYATA: menembak situs cek, melaporkan apa yg terlihat ---
-    def selftest_live(self, reveal_real_ip=True, verify=None, real_ip=None):
+    def selftest_live(self, reveal_real_ip=True, verify=None, real_ip=None,
+                      light=False):
         """Tembak situs pengecekan. Return (teks_laporan, ok_bool).
         ok=False bila: tidak lewat Tor padahal harusnya, atau IP exit == IP asli
-        (anonimitas IP gagal)."""
+        (anonimitas IP gagal).
+
+        light=True -> HANYA check.torproject.org, yang sudah memberi IsTor DAN
+        IP exit sekaligus; itulah gerbang anonimitas sesungguhnya. ipinfo hanya
+        menduplikasi IP, dan JA3 identik untuk semua worker sehingga cukup
+        diverifikasi sekali di pretest global. Dipakai untuk pretest PER-WORKER,
+        di mana 3 situs x N worker berarti puluhan round-trip Tor sebelum
+        sebaris data pun diambil."""
         out = ["=== Self-test LIVE (menembak situs cek) ==="]
         sess = self.new_identity(verify)  # identitas segar untuk tes
         ok = True
@@ -672,13 +831,15 @@ class SecurityLayer:
                 ok = False
             out.append(f"[1] check.torproject.org -> {j}")
 
-        # 2) IP/ISP/geo yang terlihat oleh situs
-        st, j, dt = _get(sess, "https://ipinfo.io/json")
-        if isinstance(j, dict):
-            out.append(f"[2] ipinfo.io ({dt:.1f}s) -> ip={j.get('ip')} "
-                       f"org={j.get('org')} loc={j.get('country')}")
-        else:
-            out.append(f"[2] ipinfo.io -> {j}")
+        # 2) IP/ISP/geo yang terlihat oleh situs (dilewati di mode ringan:
+        #    IP exit sudah didapat dari langkah [1])
+        if not light:
+            st, j, dt = _get(sess, "https://ipinfo.io/json")
+            if isinstance(j, dict):
+                out.append(f"[2] ipinfo.io ({dt:.1f}s) -> ip={j.get('ip')} "
+                           f"org={j.get('org')} loc={j.get('country')}")
+            else:
+                out.append(f"[2] ipinfo.io -> {j}")
 
         # 3) bandingkan dgn IP ASLI. Jika real_ip dioper (mode multi-worker),
         #    JANGAN hit langsung lagi — pakai nilai itu (hindari bongkar N kali).
@@ -689,33 +850,52 @@ class SecurityLayer:
                              "https://ipinfo.io/json")
             real_ip = j.get("ip") if isinstance(j, dict) else None
         if real_ip is not None:
-            same = (real_ip == exit_ip) or (not real_ip)
-            if same:
+            if exit_ip is None:
+                # TIDAK TAHU bukan berarti BERBEDA. Membandingkan IP asli dengan
+                # None selalu menghasilkan "berbeda" -> jaminan PALSU di baris
+                # paling penting seluruh tool. Gagal secara eksplisit.
                 ok = False
-            verdict = "SAMA / tak bisa pastikan (!)" if same else "BERBEDA (bagus)"
+                verdict = "TAK BISA DIPASTIKAN (!) — IP exit tak terbaca"
+            elif not real_ip or real_ip == exit_ip:
+                ok = False
+                verdict = "SAMA (!) — yang terlihat target adalah IP ASLImu"
+            else:
+                verdict = "BERBEDA (bagus)"
             out.append(f"[3] IP asli={real_ip} vs exit={exit_ip} -> {verdict}")
         elif not self.proxy_url:
             ok = False
             out.append("[3] TANPA proxy -> situs melihat IP ASLImu (tak anonim)")
+        elif self.is_tor:
+            # IP asli tak terbaca, tapi IsTor=True (langkah [1]) sudah bukti
+            # positif sendiri — kalau tidak, [1] pasti sudah menggagalkan.
+            out.append("[3] IP asli tak terbaca; IsTor=True sudah jadi bukti "
+                       "positif")
         else:
-            out.append("[3] (lewati perbandingan IP asli)")
+            # Proxy non-Tor: tak ada sinyal setara IsTor. Tanpa IP asli sebagai
+            # pembanding, TIDAK ADA yang benar-benar terverifikasi.
+            ok = False
+            out.append("[3] TAK BISA DIPASTIKAN (!) — IP asli tak terbaca dan "
+                       "proxy non-Tor tak memberi bukti apa pun")
 
-        # 4) fingerprint TLS via browserleaks
-        st, j, dt = _get(sess, "https://tls.browserleaks.com/json")
-        if isinstance(j, dict):
-            ja3 = j.get("ja3_hash") or j.get("ja3")
-            ja3n = j.get("ja3n_hash")
-            ja4 = j.get("ja4")
-            ua = j.get("user_agent", "")
-            hint = ("menyerupai browser (impersonate aktif)"
-                    if self.impersonate
-                    else "JA3 kemungkinan 'python' (mode urllib) — mudah dideteksi")
-            out.append(f"[4] tls.browserleaks.com ({dt:.1f}s) -> "
-                       f"ja3={ja3} ja3n={ja3n} ja4={ja4}\n"
-                       f"    ua-terlihat={ua[:60]!r}\n"
-                       f"    {hint}")
-        else:
-            out.append(f"[4] tls.browserleaks.com -> {j}")
+        # 4) fingerprint TLS via browserleaks (dilewati di mode ringan: JA3
+        #    identik untuk semua worker -> cukup diperiksa sekali secara global)
+        if not light:
+            st, j, dt = _get(sess, "https://tls.browserleaks.com/json")
+            if isinstance(j, dict):
+                ja3 = j.get("ja3_hash") or j.get("ja3")
+                ja3n = j.get("ja3n_hash")
+                ja4 = j.get("ja4")
+                ua = j.get("user_agent", "")
+                hint = ("menyerupai browser (impersonate aktif)"
+                        if self.impersonate
+                        else "JA3 kemungkinan 'python' (mode urllib) — "
+                             "mudah dideteksi")
+                out.append(f"[4] tls.browserleaks.com ({dt:.1f}s) -> "
+                           f"ja3={ja3} ja3n={ja3n} ja4={ja4}\n"
+                           f"    ua-terlihat={ua[:60]!r}\n"
+                           f"    {hint}")
+            else:
+                out.append(f"[4] tls.browserleaks.com -> {j}")
 
         out.append("--- verdict: " + ("OK (anonimitas IP aktif)" if ok
                                        else "GAGAL (lihat tanda ! di atas)"))
@@ -791,6 +971,32 @@ def from_env(proxy=None, tor=False, tor_proxy=None, jitter=None,
         is_tor=is_tor, isolate_streams=iso, rotate_every=rev, rotate_mode=rmode,
         control_addr=ctrl, control_pw=ctrl_pw, opsec_strict=strict,
         jitter_dist=jdist, impersonate_pool=imp_pool)
+
+
+def pretest_with_retry(security, real_ip=None, tries=3, light=False, log=None):
+    """Jalankan pretest anonimitas; tiap kegagalan -> identitas (exit) BARU lalu
+    coba lagi. Return (teks_laporan_terakhir, ok).
+
+    Exit node yang lambat atau masuk blocklist situs itu LUMRAH di Tor. Kalau
+    satu kegagalan langsung menggugurkan seluruh run, satu-satunya jalan keluar
+    yang tersisa bagi operator adalah --force — persis refleks berbahaya yang
+    gerbang ini ada untuk mencegah. Ganti exit dulu, baru menyerah.
+
+    `real_ip` diambil sekali oleh pemanggil (capture_real_ip) dan dipakai ulang
+    di semua percobaan, supaya IP asli tak dibongkar berkali-kali."""
+    log = log or (lambda *a, **k: None)
+    tries = max(1, int(tries))
+    text, ok = "", False
+    for attempt in range(1, tries + 1):
+        text, ok = security.selftest_live(reveal_real_ip=False, real_ip=real_ip,
+                                          light=light)
+        if ok:
+            return text, True
+        if attempt < tries:
+            log(f"pretest gagal (percobaan {attempt}/{tries}) — ganti exit node "
+                f"lalu coba lagi", "!")
+            security.new_identity()
+    return text, False
 
 
 def capture_real_ip(timeout=20):

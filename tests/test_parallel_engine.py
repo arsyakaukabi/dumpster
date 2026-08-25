@@ -202,7 +202,8 @@ def test_pretest_worker_retries_then_aborts():
             self.rotations = 0
         def new_identity(self):
             self.rotations += 1
-        def selftest_live(self, reveal_real_ip=False, real_ip=None):
+        def selftest_live(self, reveal_real_ip=False, real_ip=None,
+                          verify=None, light=False):
             return ("report", self.results.pop(0))
     # all fail -> after 3 tries returns False
     sec = FakeSec([False, False, False, False])
@@ -227,6 +228,9 @@ def test_render_dashboard_basic():
         "elapsed": 134.0,
         "rows_done": 412000,
         "grand_total": 1000408,
+        "bytes_done": 412 * 1024 ** 2,
+        "grand_bytes": 1000 * 1024 ** 2,
+        "wire_bytes": 900 * 1024 ** 2,
         "rate": 1800.0,
         "eta": "5m20s",
         "in_flight": 3,
@@ -248,13 +252,16 @@ def test_render_dashboard_basic():
     full = "\n".join(lines)
     assert "\x1b" not in full, "ANSI escape code found in render_dashboard output"
 
-    # Overall line has correct percent, human counts
-    overall_line = next(l for l in lines if "%" in l)
+    # Overall line is in BYTES (baris tak sebanding satu sama lain — lihat
+    # tests/test_byte_progress.py); persentase pun diturunkan dari byte.
+    overall_line = next(l for l in lines if "overall" in l)
     assert "41%" in overall_line, f"Expected '41%' in overall line: {overall_line!r}"
-    # human_count(412000) => "412.0k" or "412k" — accept either
-    assert "412" in overall_line and "k" in overall_line, \
-        f"Expected '412...k' in overall line: {overall_line!r}"
-    assert "1.00M" in overall_line, f"Expected '1.00M' in overall line: {overall_line!r}"
+    assert "412.0MB" in overall_line, overall_line
+    assert "/s wire" in overall_line, overall_line
+
+    # Baris tetap dilaporkan, sebagai angka sekunder di baris counter
+    counters = next(l for l in lines if "in-flight" in l)
+    assert "412" in counters and "1.00M" in counters, counters
 
     # One worker line per worker entry (4 workers)
     worker_lines = [l for l in lines if l.strip().startswith("W")]

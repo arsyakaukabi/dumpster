@@ -1,0 +1,14 @@
+# service/app.py — endpoint /tarik
+fastapi
+uvicorn
+anyio
+
+# pymysql dipakai service (source) & dumpster (tulis ke tujuan)
+pymysql
+
+# dumpster/security.py — opsional, hanya untuk --secure/--tor/--impersonate/--proxy
+curl_cffi
+PySocks
+
+# tests/
+pytest

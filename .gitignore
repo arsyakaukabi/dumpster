@@ -16,3 +16,6 @@ server.pid
 __pycache__/
 *.pyc
 *.jsonl
+
+# venv
+.venv/

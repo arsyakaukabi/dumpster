@@ -24,9 +24,13 @@ Contoh:
 """
 
 import argparse
+import dataclasses
 import datetime
+import hashlib
+import http.client
 import json
 import os
+import re
 import signal
 import ssl
 import sys
@@ -87,6 +91,11 @@ class ReqLog:
                response=None, error=None, phase=None):
         if isinstance(payload, bytes):
             payload = payload.decode("utf-8", "replace")
+        # Ukuran ASLI, diukur SEBELUM _trunc(): dipasangkan dengan latency_s,
+        # transcript JSONL jadi bisa langsung dipakai menghitung throughput
+        # (byte/detik) per request tanpa instrumentasi tambahan.
+        resp_bytes = (len(response.encode("utf-8"))
+                      if response is not None else None)
         with self._lock:
             self.n += 1
             rec = {
@@ -94,6 +103,7 @@ class ReqLog:
                 "n": self.n, "method": method, "url": url, "status": status,
                 "latency_s": round(latency, 3) if latency is not None else None,
                 "phase": phase, "payload": payload,
+                "resp_bytes": resp_bytes,
                 "response": self._trunc(response), "error": error,
             }
             self.last = rec
@@ -172,6 +182,14 @@ class Live:
         self.ident_map = {}        # thread ident -> wid
         self.grand_total = 0
         self.rows_done = 0
+        # Byte SUMBER (posisi) dan byte KAWAT (kecepatan) dihitung terpisah.
+        self.grand_bytes = 0
+        self.bytes_done = 0
+        self.wire_bytes = 0
+        # Sudah ada di tujuan dari run SEBELUMNYA. Masuk hitungan posisi,
+        # tidak masuk hitungan kecepatan.
+        self.rows_base = 0
+        self.bytes_base = 0
         self.retries = 0
         self.deferred = 0
         self.title = ""
@@ -236,6 +254,23 @@ class Live:
         """Set grand total rows (call before run_parallel)."""
         with self._lock:
             self.grand_total = grand
+
+    def set_total_bytes(self, grand):
+        """Penyebut progres: total byte sumber (SUM(DATA_LENGTH))."""
+        with self._lock:
+            self.grand_bytes = grand
+
+    def seed_done(self, rows, src_bytes):
+        """Pekerjaan yang sudah ada di tujuan sebelum sesi ini dimulai."""
+        with self._lock:
+            self.rows_base = int(rows or 0)
+            self.bytes_base = int(src_bytes or 0)
+
+    def add_bytes(self, src, wire):
+        """Akumulasi byte sumber (posisi) dan byte kawat (kecepatan)."""
+        with self._lock:
+            self.bytes_done += int(src or 0)
+            self.wire_bytes += int(wire or 0)
 
     def note_retry(self):
         """Record a transient retry."""
@@ -350,6 +385,11 @@ class Live:
             "elapsed": elapsed,
             "rows_done": rows_done,
             "grand_total": grand_total,
+            "bytes_done": self.bytes_done,
+            "grand_bytes": self.grand_bytes,
+            "wire_bytes": self.wire_bytes,
+            "rows_base": self.rows_base,
+            "bytes_base": self.bytes_base,
             "rate": rate,
             "eta": eta,
             "in_flight": in_flight,
@@ -401,8 +441,10 @@ class Live:
         remaining = grand_total - rows_done
         eta = _prog.fmt_eta(remaining / rate) if rate > 0 else "?"
         sys.stderr.write(
-            f"[live {mmss}] done {rows_h}/{total_h} {pct}%"
-            f" {rate_h}/s ETA {eta}"
+            f"[live {mmss}] {_prog.human_bytes(self.bytes_base + self.bytes_done)}/"
+            f"{_prog.human_bytes(self.grand_bytes)}"
+            f" | rows {rows_h}/{total_h} {pct}%"
+            f" | {rate_h} rows/s ETA {eta}"
             f" | in-flight {in_flight} retries {retries}\n"
         )
         sys.stderr.flush()
@@ -573,6 +615,117 @@ def plain_opener(verify=True):
         urllib.request.HTTPSHandler(context=ctx))
 
 
+def rows_for_target_bytes(avg_row_len, target_bytes, ceiling, floor=100):
+    """Berapa baris kira-kira mengisi `target_bytes`, dari AVG_ROW_LENGTH.
+
+    `--batch` menghitung BARIS, tapi yang menyebabkan timeout adalah BYTE: satu
+    angka baris yang sama menghasilkan payload 100x berbeda antara tabel sempit
+    dan tabel lebar. AVG_ROW_LENGTH tersedia BUTA lewat information_schema, jadi
+    bisa dipakai sebagai tebakan awal per tabel. 0/None (tabel kosong / engine
+    tak melapor) -> pakai ceiling, biarkan koreksi byte nyata yang bekerja."""
+    ceiling = max(1, int(ceiling))
+    floor = max(1, min(int(floor), ceiling))
+    if not avg_row_len or avg_row_len <= 0:
+        return ceiling
+    n = int(target_bytes // int(avg_row_len))
+    return max(floor, min(ceiling, n))
+
+
+class BatchController:
+    """Ukuran batch adaptif (AIMD: additive increase, multiplicative decrease).
+
+    Turun CEPAT saat timeout (bagi dua), naik PELAN saat lancar. Bentuknya sama
+    dengan congestion control karena masalahnya sama: kapasitas jalur (Tor +
+    server asing yang tak bisa kita suruh mengompresi) tidak diketahui, jadi
+    diraba sambil jalan. `initial` sekaligus batas ATAS — kita tak pernah minta
+    lebih besar dari yang dikonfigurasi operator."""
+
+    # Lantai KERAS controller sengaja lebih rendah daripada lantai tebakan awal
+    # di rows_for_target_bytes (100). Tabel lebar mendarat tepat di lantai
+    # tebakan itu; kalau keduanya sama, at_floor() langsung True dan timeout
+    # PERTAMA menggugurkan tabelnya tanpa pernah mengecilkan apa pun.
+    def __init__(self, initial, minimum=25, grow_after=3, factor=1.25,
+                 target_bytes=None, start=None):
+        self.max_batch = max(1, int(initial))
+        self.minimum = max(1, min(int(minimum), self.max_batch))
+        self.grow_after = max(1, int(grow_after))
+        self.factor = factor
+        self.target_bytes = int(target_bytes) if target_bytes else None
+        self._n = self.max_batch if start is None else max(
+            self.minimum, min(self.max_batch, int(start)))
+        self._streak = 0
+        # Batas atas lunak setelah timeout — mencegah ukuran melompat balik ke
+        # nilai yang baru saja gagal (osilasi). Analog 'ssthresh' TCP.
+        self._ceiling = self.max_batch
+
+    def current(self):
+        return self._n
+
+    def at_floor(self):
+        return self._n <= self.minimum
+
+    def on_timeout(self):
+        self._streak = 0
+        self._n = max(self.minimum, self._n // 2)
+        self._ceiling = self._n
+        return self._n
+
+    def on_success(self, nrows=None, nbytes=None):
+        # Jalur byte: ukuran nyata respons mengalahkan tebakan apa pun.
+        # AVG_ROW_LENGTH itu byte on-disk; JSON dengan nama kolom berulang
+        # biasanya lebih besar, jadi hanya pengukuran yang bisa dipercaya.
+        if self.target_bytes and nrows and nbytes and nrows > 0:
+            per_row = nbytes / float(nrows)
+            if per_row > 0:
+                ideal = int(self.target_bytes // per_row)
+                self._n = max(self.minimum,
+                              min(self.max_batch, self._ceiling, ideal))
+                return self._n
+        # Jalur lama: tumbuh pelan setelah sukses beruntun.
+        self._streak += 1
+        if self._streak >= self.grow_after and self._n < self.max_batch:
+            self._streak = 0
+            self._n = min(self.max_batch, int(self._n * self.factor))
+        return self._n
+
+
+class QueryTimeout(Exception):
+    """Endpoint tak menjawab dalam batas waktu.
+
+    Hampir selalu berarti RESPONSE TERLALU BESAR untuk timeout yang berlaku,
+    bukan circuit rusak. Mengulang SQL yang sama = timeout lagi; pemanggil
+    harus MENGECILKAN batch (lihat BatchController)."""
+
+
+def classify_failure(exc):
+    """Klasifikasi kegagalan transport -> 'timeout' | 'connection' | 'other'.
+
+    Pembedaan ini yang menentukan reaksi: timeout -> kecilkan batch (identitas
+    TETAP), connection -> socket baru (circuit TETAP), other -> rotasi
+    identitas. Sebelumnya semuanya diperlakukan sebagai 'circuit rusak'.
+    """
+    cur = exc
+    for _ in range(5):                     # batasi penelusuran .reason
+        if cur is None:
+            break
+        name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        # timeout diperiksa DULU: 'ConnectTimeout' mengandung dua-duanya.
+        if (isinstance(cur, TimeoutError) or "timeout" in name
+                or "timed out" in msg):
+            return "timeout"
+        if (isinstance(cur, (ConnectionError, ssl.SSLError,
+                             http.client.RemoteDisconnected))
+                or "connection" in name or "disconnect" in name
+                or "ssl" in name):
+            return "connection"
+        cur = getattr(cur, "reason", None) if isinstance(
+            cur, urllib.error.URLError) else None
+        if isinstance(cur, str):           # URLError.reason kadang string
+            cur = None
+    return "other"
+
+
 class Tarik:
     def __init__(self, endpoint, kunci="direct", verify=True, timeout=60,
                  security=None, retries=2, retry_wait=3.0, rotate_on_retry=True):
@@ -583,6 +736,10 @@ class Tarik:
         self.retries = max(0, int(retries))     # jumlah percobaan ULANG
         self.retry_wait = float(retry_wait)      # backoff dasar (×nomor percobaan)
         self.rotate_on_retry = rotate_on_retry
+        # Ukuran respons terakhir — dipakai BatchController untuk menyetel batch
+        # dari byte NYATA. Per-instance (tiap worker punya Tarik sendiri), jadi
+        # tak ada perebutan antar-thread seperti kalau membaca REQLOG global.
+        self.last_resp_bytes = None
         # Mode secure: SecurityLayer.fetch() mengelola sesinya sendiri (rotasi
         # identitas, cookie jar bersih, OPSEC lint, jitter). Mode polos: opener.
         if not security:
@@ -620,18 +777,38 @@ class Tarik:
                 status, text = self._send(payload, headers)
             except Exception as e:  # noqa: BLE001 — tak ada respons
                 lat = time.monotonic() - t0
+                kind = classify_failure(e)
                 REQLOG.record("POST", self.url, payload, status=None,
                               latency=lat, response=None,
-                              error=f"{type(e).__name__}: {e}", phase="NET")
+                              error=f"[{kind}] {type(e).__name__}: {e}",
+                              phase="NET")
+
+                if kind == "timeout":
+                    # Circuit-nya baik; payload-nya yang kebesaran. Mengulang
+                    # SQL yang sama hanya membakar timeout berikutnya — serahkan
+                    # ke pemanggil supaya batch dikecilkan.
+                    LIVE.note_retry()
+                    log(f"timeout setelah {lat:.0f}s — batch akan dikecilkan "
+                        f"(identitas dipertahankan)", "!")
+                    raise QueryTimeout(
+                        f"timeout {lat:.0f}s pada SQL: {sql_brief(sql)}") from e
+
                 if attempt > self.retries:
                     raise
                 wait = self.retry_wait * attempt
-                log(f"request gagal (percobaan {attempt}/{self.retries + 1}): "
-                    f"{type(e).__name__}: {e}", "!")
-                if self.security and self.rotate_on_retry:
+                log(f"request gagal (percobaan {attempt}/{self.retries + 1}) "
+                    f"[{kind}]: {type(e).__name__}: {e}", "!")
+                if self.security:
                     try:
-                        self.security.new_identity()
-                        log("ganti circuit/identitas untuk percobaan ulang", "*")
+                        if kind == "connection":
+                            # socket mati -> cukup socket baru; circuit sehat
+                            # tak perlu dibuang.
+                            self.security.reset_connection()
+                            log("koneksi dibangun ulang (circuit tetap)", "*")
+                        elif self.rotate_on_retry:
+                            self.security.new_identity()
+                            log("ganti circuit/identitas untuk percobaan ulang",
+                                "*")
                     except Exception:  # noqa: BLE001
                         pass
                 LIVE.note_retry()
@@ -642,6 +819,7 @@ class Tarik:
 
             lat = time.monotonic() - t0
             LIVE.end_net()
+            self.last_resp_bytes = len(text.encode("utf-8"))
             REQLOG.record("POST", self.url, payload, status=status,
                           latency=lat, response=text, error=None, phase="LOKAL")
             if status >= 400:
@@ -728,6 +906,196 @@ def discover_tables(t, db):
     return res
 
 
+@dataclasses.dataclass
+class CatalogEntry:
+    """Hasil discovery satu tabel, disimpan di database TUJUAN.
+
+    Discovery mahal (COUNT(*) per tabel + satu probe partisi per tabel ber-PK
+    komposit) dan sebelumnya diulang seluruhnya tiap kali proses dijalankan
+    ulang. Sumber diasumsikan STATIS, jadi hasilnya dicatat sekali dan dipakai
+    ulang — resume langsung menarik data."""
+    table: str
+    src_rows: int
+    avg_row_len: int
+    data_length: int
+    lead_col: str = None
+    key_partitions: list = None      # None = sudah diprobe, kardinalitas > cap
+    key_cap: int = 0                 # --key-cap yang berlaku saat diprobe
+    key_bounds: list = None          # batas hasil sampling (lane key_span)
+
+    def to_row(self):
+        return {
+            "tbl": self.table,
+            "src_rows": int(self.src_rows or 0),
+            "avg_row_len": int(self.avg_row_len or 0),
+            "data_length": int(self.data_length or 0),
+            "lead_col": self.lead_col,
+            # None dan [] HARUS bisa dibedakan: None berarti 'diprobe, terlalu
+            # banyak nilai' dan tak boleh diprobe ulang tiap resume.
+            "keys_json": (json.dumps(self.key_partitions)
+                          if self.key_partitions is not None else None),
+            "key_cap": int(self.key_cap or 0),
+            "bounds_json": (json.dumps(self.key_bounds)
+                            if self.key_bounds is not None else None),
+        }
+
+    @classmethod
+    def from_row(cls, row):
+        raw = row.get("keys_json")
+        return cls(table=row["tbl"], src_rows=row["src_rows"],
+                   avg_row_len=row["avg_row_len"],
+                   data_length=row["data_length"],
+                   lead_col=row.get("lead_col"),
+                   key_partitions=json.loads(raw) if raw else None,
+                   key_cap=row.get("key_cap") or 0,
+                   key_bounds=(json.loads(row["bounds_json"])
+                               if row.get("bounds_json") else None))
+
+
+def stale_probe(entry, key_cap):
+    """True bila entri perlu diprobe ULANG karena --key-cap dinaikkan.
+
+    Katalog menyimpan cap yang berlaku saat probe dilakukan. Tanpa ini,
+    menaikkan --key-cap tak berefek apa pun pada resume: tabel yang dulu
+    "tak terenumerasi" tetap keyset 1-worker, dan operator harus ingat
+    --rediscover (yang membuang SELURUH katalog, jauh lebih mahal)."""
+    if entry is None or entry.key_partitions is not None:
+        return False
+    return int(entry.key_cap or 0) < int(key_cap)
+
+
+def catalog_covers(catalog, tables):
+    """True bila katalog memuat SEMUA tabel yang akan didump. Kalau ada yang
+    hilang (tabel baru di sumber), discovery diulang penuh — lebih baik lambat
+    daripada diam-diam melewatkan tabel."""
+    if not catalog or not tables:
+        return False
+    return all(name in catalog for name in tables)
+
+
+def total_source_bytes(catalog, tables):
+    """Total byte sumber untuk penyebut progres. DATA_LENGTH bila ada, kalau
+    tidak jatuh ke rows x avg_row_len."""
+    total = 0
+    for name in tables:
+        e = catalog.get(name)
+        if e is None:
+            continue
+        total += int(e.data_length or 0) or int(e.src_rows or 0) * int(
+            e.avg_row_len or 0)
+    return total
+
+
+def discover_table_stats(t, db):
+    """AVG_ROW_LENGTH + DATA_LENGTH tiap tabel — SATU request untuk seluruh
+    database. -> {nama: (avg_row_len, data_length)}
+
+    avg_row_len jadi tebakan awal ukuran batch (rows_for_target_bytes);
+    data_length jadi penyebut progres berbasis byte. Murni buta: hanya
+    information_schema lewat endpoint."""
+    rows = t.query(
+        "SELECT table_name AS n, avg_row_length AS a, data_length AS d "
+        "FROM information_schema.tables "
+        f"WHERE table_schema = {sql_lit(db)} AND table_type = 'BASE TABLE'")
+    return {r["n"]: (r["a"] or 0, r["d"] or 0) for r in rows}
+
+
+def discover_all_columns(t, db):
+    """Kolom + DATA_TYPE SEMUA tabel — SATU request. -> {tabel: [(nama, tipe)]}
+
+    Selain hemat (menggantikan satu request per tabel), tipe kolom dibutuhkan
+    build_catalog untuk memutuskan lane dengan BENAR: tanpa tipe, PK integer
+    satu kolom salah dikira 'keyset' dan diprobe sia-sia."""
+    rows = t.query(
+        "SELECT table_name AS t, column_name AS n, data_type AS d "
+        "FROM information_schema.columns "
+        f"WHERE table_schema = {sql_lit(db)} "
+        "ORDER BY table_name, ordinal_position")
+    out = {}
+    for r in rows:
+        out.setdefault(r["t"], []).append((r["n"], r["d"]))
+    return out
+
+
+def ensure_catalog_entries(t, db, tables, sink, key_cap=10000, existing=None,
+                           log=None):
+    """Lengkapi katalog untuk `tables`; return (catalog, deferred).
+
+    Dua sifat yang membuat discovery tahan interupsi:
+      1. tiap entri DISIMPAN SEGERA setelah dibuat — proses yang mati keras di
+         tengah tak membuang tabel-tabel yang sudah selesai;
+      2. hanya tabel yang BELUM ada di katalog yang di-discovery — jadi katalog
+         separuh jadi benar-benar berguna, bukan sekadar tersimpan.
+
+    Discovery satu tabel yang gagal menunda tabel itu saja; sisanya lanjut."""
+    log = log or (lambda *a, **k: None)
+    catalog = dict(existing or {})
+    missing = [n for n in tables
+               if n not in catalog or stale_probe(catalog[n], key_cap)]
+    deferred = []
+    if not missing:
+        return catalog, deferred
+    all_cols = discover_all_columns(t, db)
+    for i, name in enumerate(missing, 1):
+        _STAGE["desc"] = f"katalog `{name}` ({i}/{len(missing)})"
+        try:
+            entry = build_catalog(t, db, [name], key_cap=key_cap,
+                                  all_cols=all_cols)[name]
+        except Exception as e:  # noqa: BLE001
+            log(f"discovery `{name}` gagal setelah retry: "
+                f"{type(e).__name__}: {e}", "!", 2)
+            log("tabel ini DITUNDA (dicoba lagi saat resume).", "!", 2)
+            deferred.append(name)
+            continue
+        sink.save_catalog([entry])      # durable SEBELUM tabel berikutnya
+        catalog[name] = entry
+    return catalog, deferred
+
+
+def build_catalog(t, db, tables, key_cap=10000, all_cols=None):
+    """Discovery penuh satu database -> {nama: CatalogEntry}.
+
+    Dijalankan SEKALI; hasilnya disimpan di tujuan dan dipakai ulang oleh setiap
+    resume. Partisi selalu diprobe di sini (sekali seumur katalog) supaya
+    berpindah ke mode paralel nanti tak perlu discovery ulang."""
+    stats = discover_table_stats(t, db)
+    if all_cols is None:
+        all_cols = discover_all_columns(t, db)
+    catalog = {}
+    for i, name in enumerate(tables, 1):
+        _STAGE["desc"] = f"katalog `{name}` ({i}/{len(tables)})"
+        avg, dlen = stats.get(name, (0, 0))
+        rows_n = table_count(t, db, name)
+        pk = discover_pk(t, db, name)
+        lead = pk[0] if pk else None
+        parts = None
+        import parallel as PL
+        col_types = {n: d for n, d in all_cols.get(name, [])}
+        # Probe HANYA bila lane-nya benar-benar butuh batas nilai. Dengan
+        # col_types kosong, PK integer satu kolom salah dikira 'keyset' dan
+        # diprobe percuma — plus laporannya jadi salah.
+        bounds = None
+        if lead and PL.choose_lane(pk, col_types) == "keyset":
+            try:
+                parts = discover_key_partitions(t, db, name, lead, cap=key_cap)
+            except QueryTimeout:
+                parts = None
+            if parts is None:
+                # Kardinalitas terlalu besar untuk dienumerasi. Untuk membelah
+                # jadi N bagian kita cuma butuh N-1 nilai batas.
+                nparts = min(32, max(2, int(rows_n) // 50_000))
+                try:
+                    bounds = sample_key_boundaries(
+                        t, db, name, lead, rows_n, nparts) or None
+                except QueryTimeout:
+                    bounds = None
+        catalog[name] = CatalogEntry(
+            table=name, src_rows=rows_n, avg_row_len=avg, data_length=dlen,
+            lead_col=lead, key_partitions=parts, key_cap=key_cap,
+            key_bounds=bounds)
+    return catalog
+
+
 def discover_columns(t, db, table):
     rows = t.query(
         "SELECT column_name AS n, data_type AS d "
@@ -745,6 +1113,54 @@ def discover_pk(t, db, table):
     return [r["n"] for r in rows]
 
 
+def sample_key_boundaries(t, db, table, lead_col, rows, parts):
+    """Ambil `parts-1` nilai batas untuk membelah tabel jadi `parts` bagian
+    yang seimbang menurut JUMLAH BARIS.
+
+    Kuncinya: tiap query melangkah maju dari batas sebelumnya
+    (`WHERE lead > batas_terakhir ... OFFSET stride`), jadi masing-masing hanya
+    memindai SATU langkah indeks — bukan dari awal tabel. Total biaya ≈ satu
+    kali pindai indeks, dipecah jadi beberapa query, sekali seumur katalog.
+
+    Ini menggantikan enumerasi seluruh nilai kunci, yang mentok begitu
+    kardinalitasnya ratusan ribu."""
+    parts = max(1, int(parts))
+    if parts < 2:
+        return []
+    stride = max(1, int(rows) // parts)
+    out, prev = [], None
+    for _ in range(parts - 1):
+        cond = "" if prev is None else f"WHERE `{lead_col}` > {sql_lit(prev)} "
+        res = t.query(f"SELECT `{lead_col}` AS v FROM `{db}`.`{table}` "
+                      f"{cond}ORDER BY `{lead_col}` "
+                      f"LIMIT 1 OFFSET {stride - 1}")
+        if not res:
+            break                      # sisa baris lebih pendek dari satu langkah
+        val = res[0]["v"]
+        if prev is not None and val == prev:
+            break                      # tak maju: nilai kembar mendominasi
+        out.append(val)
+        prev = val
+    return out
+
+
+def discover_key_partitions(t, db, table, lead_col, cap=10000):
+    """Nilai DISTINCT kolom PK terdepan, TERURUT — batas partisi untuk lane
+    key_range. Return None bila kardinalitas melebihi `cap`.
+
+    Satu request, respons terbatas, dan ini loose index scan pada prefiks PK
+    sehingga murah berapa pun besar tabelnya. Sepenuhnya BUTA: tak ada asumsi
+    soal tipe kolom, penamaan, atau distribusi — hanya apa yang dijawab
+    endpoint. Diminta cap+1 supaya luapan bisa DIDETEKSI, bukan diam-diam
+    terpotong (partisi dari daftar terpotong akan melewatkan baris)."""
+    rows = t.query(f"SELECT DISTINCT `{lead_col}` AS v "
+                   f"FROM `{db}`.`{table}` ORDER BY `{lead_col}` "
+                   f"LIMIT {int(cap) + 1}")
+    if len(rows) > cap:
+        return None
+    return [r["v"] for r in rows]
+
+
 def discover_pk_bounds(t, db, table, pk_col):
     """MIN/MAX PK numerik di sumber, untuk partisi pk_range. (None, None) bila kosong."""
     rows = t.query(f"SELECT MIN(`{pk_col}`) AS lo, MAX(`{pk_col}`) AS hi "
@@ -753,16 +1169,27 @@ def discover_pk_bounds(t, db, table, pk_col):
     return r.get("lo"), r.get("hi")
 
 
-def build_table_meta(t, db, name, src_rows):
-    """Kumpulkan metadata satu tabel untuk parallel.build_plan."""
+def build_table_meta(t, db, name, src_rows, catalog=None):
+    """Kumpulkan metadata satu tabel untuk parallel.build_plan.
+
+    Batas partisi & statistik diambil dari CatalogEntry (hasil discovery yang
+    sudah tersimpan), jadi resume tak memprobe ulang. Hanya kolom yang masih
+    perlu ditanyakan — murah, dan dibutuhkan untuk merakit SQL."""
     columns = discover_columns(t, db, name)
     col_types = {c[0]: c[1] for c in columns}
     pk = discover_pk(t, db, name)
     meta = {"db": db, "table": name, "pk_cols": pk, "col_types": col_types,
-            "columns": columns, "rows": src_rows, "min_pk": None, "max_pk": None}
+            "columns": columns, "rows": src_rows, "min_pk": None,
+            "max_pk": None,
+            "key_partitions": catalog.key_partitions if catalog else None,
+            "key_bounds": catalog.key_bounds if catalog else None,
+            "avg_row_len": catalog.avg_row_len if catalog else 0}
     import parallel as PL
     if PL.choose_lane(pk, col_types) == "pk_range":
         meta["min_pk"], meta["max_pk"] = discover_pk_bounds(t, db, name, pk[0])
+    elif pk and not meta["key_partitions"] and not meta["key_bounds"]:
+        log(f"`{name}`: kunci `{pk[0]}` tak terpartisi — tetap 1 task "
+            f"keyset, tabel ini TIDAK paralel.", "!", 2)
     return meta
 
 
@@ -774,22 +1201,94 @@ def order_by_clause(pk_cols, n_cols):
     return ", ".join(str(i) for i in range(1, n_cols + 1))
 
 
+# DEFINER=`user`@`host` — dengan backtick, kutip tunggal, atau polos.
+_IDENT = r"(?:`(?:[^`]|``)*`|'(?:[^']|'')*'|[^\s@]+)"
+_DEFINER_RE = re.compile(
+    rf"\s*DEFINER\s*=\s*{_IDENT}\s*@\s*{_IDENT}\s*", re.IGNORECASE)
+
+
+def strip_definer(ddl):
+    """Buang klausa `DEFINER=user@host` dari DDL.
+
+    User itu ada di server SUMBER; di tujuan biasanya tidak, dan MariaDB menolak
+    membuat objeknya (butuh SUPER untuk menetapkan definer orang lain).
+    mysqldump melakukan hal yang sama. Klausa `SQL SECURITY DEFINER` — yang
+    kebetulan memuat kata yang sama — sengaja DIPERTAHANKAN."""
+    return _DEFINER_RE.sub(" ", ddl, count=1).replace("CREATE  ", "CREATE ", 1)
+
+
+def ddl_cached(sink, cache, obj, kind, fetch):
+    """DDL satu objek: dari cache bila ada, kalau tidak ambil lalu SIMPAN.
+
+    `SHOW CREATE` untuk tiap tabel/view/rutin diulang di setiap run — pada satu
+    database nyata (64 tabel + 76 view) itu 140 request lewat Tor, ~116 detik
+    sebelum sebaris data pun diambil. Sumber diasumsikan statis, jadi DDL cukup
+    diambil sekali. `--rediscover` mengosongkan cache ini.
+
+    Kegagalan pengambilan TIDAK disimpan: resume berikutnya harus mencoba lagi,
+    bukan mewarisi kegagalan."""
+    key = (obj, kind)
+    if key in cache:
+        return cache[key]
+    ddl = fetch()
+    cache[key] = ddl
+    sink.save_ddl(obj, kind, ddl)
+    return ddl
+
+
+def pick_create_stmt(row, kind):
+    """Ambil DDL dari satu baris `SHOW CREATE <kind>`.
+
+    Nama kolomnya bervariasi antar versi server (kode lama sudah menangani
+    `'Create View '` dengan spasi di belakang), jadi pencocokan dilakukan
+    case-insensitive + abaikan spasi. Fallback HANYA mempertimbangkan string
+    yang benar-benar dimulai `CREATE`: fallback lama 'string terpanjang' pernah
+    memilih kolom `sql_mode` (89 char) di atas DDL fungsi pendek (63 char), lalu
+    string itu dieksekusi apa adanya dan menghasilkan error 1064.
+
+    Lebih baik gagal jelas daripada mengirim string sembarang ke server."""
+    want = f"create {kind}".lower()
+    for k, v in row.items():
+        if isinstance(v, str) and str(k).strip().lower() == want:
+            return v
+    creates = [v for v in row.values()
+               if isinstance(v, str) and v.lstrip().upper().startswith("CREATE")]
+    if creates:
+        return max(creates, key=len)
+    raise RuntimeError(
+        f"DDL {kind} tak ditemukan di hasil SHOW CREATE "
+        f"(kolom: {sorted(map(str, row))})")
+
+
+def discover_routines(t, db):
+    """FUNCTION & PROCEDURE tersimpan di satu database.
+
+    Tanpa ini, view mana pun yang memanggil stored function GAGAL dibuat di
+    tujuan ('FUNCTION x does not exist') berapa pun worker yang dipakai."""
+    rows = t.query(
+        "SELECT routine_name AS n, routine_type AS t "
+        "FROM information_schema.routines "
+        f"WHERE routine_schema = {sql_lit(db)} "
+        "ORDER BY FIELD(routine_type,'FUNCTION','PROCEDURE'), routine_name")
+    return [(r["n"], r["t"]) for r in rows]
+
+
+def get_create_routine(t, db, name, rtype):
+    """DDL satu rutin, DEFINER di-strip."""
+    kind = "FUNCTION" if str(rtype).upper() == "FUNCTION" else "PROCEDURE"
+    rows = t.query(f"SHOW CREATE {kind} `{db}`.`{name}`")
+    return strip_definer(pick_create_stmt(rows[0], kind))
+
+
 def get_create(t, db, table, is_view):
     kind = "VIEW" if is_view else "TABLE"
     rows = t.query(f"SHOW CREATE {kind} `{db}`.`{table}`")
-    row = rows[0]
-    # kunci hasil SHOW CREATE: "Create Table" / "Create View"
-    stmt = None
-    for k in ("Create Table", "Create View", "Create View "):
-        if k in row:
-            stmt = row[k]
-            break
-    if stmt is None:  # fallback: value string terpanjang
-        stmt = max((v for v in row.values() if isinstance(v, str)), key=len)
+    stmt = pick_create_stmt(rows[0], kind)
 
     # Strip qualifier db sumber agar objek mendarat di db tujuan saat remap
     # (mis. VIEW `seed_random_db`.`latest` -> VIEW `latest`). Seperti mysqldump.
-    return stmt.replace(f"`{db}`.", "")
+    # DEFINER juga dibuang: user sumber biasanya tak ada di server tujuan.
+    return strip_definer(stmt.replace(f"`{db}`.", ""))
 
 
 def table_count(t, db, table):
@@ -800,7 +1299,8 @@ def table_count(t, db, table):
 # ---------------------------------------------------------------------------
 # Dump data (paginasi via LIMIT/OFFSET)
 # ---------------------------------------------------------------------------
-def dump_table_data(t, db, table, columns, sink, batch, progress, src_n=None):
+def dump_table_data(t, db, table, columns, sink, batch, progress, src_n=None,
+                    avg_row_len=0, target_bytes=None):
     """Dump data satu tabel via OFFSET. Resume: offset awal = COUNT(*) dest.
     Pause: berhenti di sela batch bila _STOP diset (raise Paused)."""
     col_names = [c[0] for c in columns]
@@ -818,16 +1318,31 @@ def dump_table_data(t, db, table, columns, sink, batch, progress, src_n=None):
         progress.finish_table()
         return
 
+    start = (rows_for_target_bytes(avg_row_len, target_bytes, ceiling=batch)
+             if target_bytes and avg_row_len else None)
+    ctl = BatchController(batch, target_bytes=target_bytes, start=start)
     offset = done
     while offset < src_n:
         if _STOP["flag"]:
             progress.paused()
             raise Paused()
         _STAGE["desc"] = (f"dump `{db}`.`{table}` "
-                          f"(batch offset {offset}/{src_n})")
-        rows = t.query(
-            f"SELECT {col_list} FROM `{db}`.`{table}` "
-            f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
+                          f"(batch offset {offset}/{src_n}, "
+                          f"batch {ctl.current()})")
+        try:
+            rows = t.query(
+                f"SELECT {col_list} FROM `{db}`.`{table}` "
+                f"ORDER BY {order} LIMIT {ctl.current()} OFFSET {offset}")
+        except QueryTimeout:
+            if ctl.at_floor():
+                raise           # batch terkecil pun timeout: bukan soal ukuran
+            prev = ctl.current()
+            new = ctl.on_timeout()
+            log(f"timeout: batch `{table}` {prev} -> {new} baris "
+                f"(offset {offset} diulang)", "!", 2)
+            continue
+        ctl.on_success(nrows=len(rows),
+                       nbytes=getattr(t, "last_resp_bytes", None))
         if not rows:
             break
         values = ["(" + ", ".join(fmt_value(r[c], col_types[c])
@@ -909,6 +1424,108 @@ class MariaDBSink:
             " n  BIGINT NOT NULL,"
             " ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
             " PRIMARY KEY (tbl, lo, hi)) ENGINE=InnoDB")
+        # Lane key_range memakai batas NILAI (varchar/tanggal/desimal), yang tak
+        # muat di kolom BIGINT di atas. Tabel sendiri, dikunci hash supaya
+        # panjang nilai apa pun aman sebagai primary key.
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_done_kv` ("
+            " k   CHAR(40) NOT NULL,"
+            " tbl VARCHAR(255) NOT NULL,"
+            " lo  TEXT, hi TEXT,"
+            " n   BIGINT NOT NULL,"
+            " ts  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (k), KEY tbl_idx (tbl)) ENGINE=InnoDB")
+
+    def ensure_catalog(self):
+        """Katalog discovery per-DB tujuan. Dipanggil setelah USE <db>."""
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_catalog` ("
+            " tbl         VARCHAR(255) NOT NULL,"
+            " src_rows    BIGINT,"
+            " avg_row_len BIGINT,"
+            " data_length BIGINT,"
+            " lead_col    VARCHAR(255),"
+            " keys_json   LONGTEXT,"
+            " key_cap     BIGINT DEFAULT 0,"
+            " bounds_json LONGTEXT,"
+            " ts          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (tbl)) ENGINE=InnoDB")
+        # katalog yang dibuat versi lama belum punya kolom ini
+        try:
+            self.cur.execute("ALTER TABLE `_dumpster_catalog` "
+                             "ADD COLUMN key_cap BIGINT DEFAULT 0")
+        except Exception:  # noqa: BLE001 — kolom sudah ada
+            pass
+        try:
+            self.cur.execute("ALTER TABLE `_dumpster_catalog` "
+                             "ADD COLUMN bounds_json LONGTEXT")
+        except Exception:  # noqa: BLE001 — kolom sudah ada
+            pass
+
+    def ensure_ddl_cache(self):
+        """Cache DDL per objek. Dipanggil setelah USE <db>."""
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_ddl` ("
+            " obj  VARCHAR(255) NOT NULL,"
+            " kind VARCHAR(16)  NOT NULL,"
+            " ddl  LONGTEXT,"
+            " ts   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (obj, kind)) ENGINE=InnoDB")
+
+    def load_ddl(self):
+        self.cur.execute("SELECT obj, kind, ddl FROM `_dumpster_ddl`")
+        return {(o, k): d for o, k, d in self.cur.fetchall()}
+
+    def save_ddl(self, obj, kind, ddl):
+        self.cur.execute(
+            "REPLACE INTO `_dumpster_ddl` (obj, kind, ddl) VALUES (%s,%s,%s)",
+            (obj, kind, ddl))
+
+    def clear_ddl(self):
+        self.cur.execute("DELETE FROM `_dumpster_ddl`")
+
+    def load_catalog(self):
+        self.cur.execute(
+            "SELECT tbl, src_rows, avg_row_len, data_length, lead_col, "
+            "keys_json, key_cap, bounds_json FROM `_dumpster_catalog`")
+        out = {}
+        for (tbl, rows_n, avg, dlen, lead, keys, cap,
+             bounds) in self.cur.fetchall():
+            out[tbl] = CatalogEntry.from_row(
+                {"tbl": tbl, "src_rows": rows_n, "avg_row_len": avg,
+                 "data_length": dlen, "lead_col": lead, "keys_json": keys,
+                 "key_cap": cap, "bounds_json": bounds})
+        return out
+
+    def save_catalog(self, entries):
+        for e in entries:
+            r = e.to_row()
+            self.cur.execute(
+                "REPLACE INTO `_dumpster_catalog` (tbl, src_rows, avg_row_len,"
+                " data_length, lead_col, keys_json, key_cap, bounds_json)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (r["tbl"], r["src_rows"], r["avg_row_len"], r["data_length"],
+                 r["lead_col"], r["keys_json"], r["key_cap"],
+                 r["bounds_json"]))
+
+    @staticmethod
+    def _kv_key(table, lo, hi):
+        raw = f"{table}\x00{lo}\x00{hi}".encode("utf-8")
+        return hashlib.sha1(raw).hexdigest()
+
+    def record_done_kv(self, table, lo, hi, n):
+        """Catat satu potongan nilai kunci selesai (dipanggil writer SETELAH
+        data commit)."""
+        self.cur.execute(
+            "INSERT IGNORE INTO `_dumpster_done_kv` (k, tbl, lo, hi, n) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (self._kv_key(table, lo, hi), table, str(lo), str(hi), int(n)))
+
+    def load_done_kv(self, table):
+        """Set of (lo, hi) potongan nilai yang sudah tercatat untuk satu tabel."""
+        self.cur.execute(
+            "SELECT lo, hi FROM `_dumpster_done_kv` WHERE tbl=%s", (table,))
+        return {(lo, hi) for lo, hi in self.cur.fetchall()}
 
     def record_done(self, table, lo, hi, n):
         """Catat satu jendela PK selesai (dipanggil writer SETELAH data commit)."""
@@ -957,10 +1574,27 @@ def main():
     ap.add_argument("--include-system", action="store_true")
     ap.add_argument("--list", action="store_true", help="list saja, tanpa dump")
     ap.add_argument("--no-create", action="store_true")
-    ap.add_argument("--batch", type=int, default=10000)
+    ap.add_argument("--batch", type=int, default=10000,
+                    help="BATAS ATAS baris per request (default 10000). Ukuran "
+                         "sebenarnya diturunkan dari --target-bytes lalu "
+                         "disetel dari byte respons nyata.")
+    ap.add_argument("--target-bytes", type=int,
+                    default=int(os.environ.get("TARIK_TARGET_BYTES", "4000000")
+                                or 4000000),
+                    help="target ukuran payload per request, byte (default 4MB). "
+                         "Yang menyebabkan timeout adalah BYTE, bukan jumlah "
+                         "baris; 0 = matikan, pakai --batch apa adanya.")
+    ap.add_argument("--key-cap", type=int, default=10000,
+                    help="maksimum nilai kunci berbeda yang dienumerasi untuk "
+                         "memparalelkan tabel ber-PK komposit/non-numerik "
+                         "(default 10000). Di atas itu tabel jatuh ke keyset "
+                         "1-worker.")
     # --- destination ---
     ap.add_argument("--dest-db", default=os.environ.get("DEST_DB_NAME"),
                     help="nama database tujuan (override; default dari DEST_DB_NAME)")
+    ap.add_argument("--rediscover", action="store_true",
+                    help="abaikan _dumpster_catalog dan jalankan discovery "
+                         "ulang (pakai bila skema/isi sumber berubah)")
     ap.add_argument("--fresh", action="store_true",
                     help="DROP DATABASE tujuan dulu (mulai dari 0, bukan resume)")
     # --- layer security (opsional) ---
@@ -980,7 +1614,10 @@ def main():
                      help="port SOCKS Tor (default 9050)")
     sec.add_argument("--impersonate", default=None,
                      help="TLS-impersonation via curl_cffi (mis. chrome131, "
-                          "edge127, safari17_0); implikasi: --secure")
+                          "safari17_0). DEFAULT sudah aktif: 'tor145' bila "
+                          "pakai Tor, 'chrome' bila tidak — curl_cffi memberi "
+                          "koneksi keep-alive + gzip, jauh lebih cepat daripada "
+                          "urllib. Pakai 'off' untuk memaksa transport urllib.")
     sec.add_argument("--jitter", default=None,
                      help="jeda acak antar request 'min,max' detik (mis. 0.3,1.5)")
     sec.add_argument("--no-rotate-ua", action="store_true",
@@ -1100,10 +1737,15 @@ def main():
               rotate_on_retry=not args.no_rotate_on_retry)
 
     if security:
-        bits = ["Tor" if getattr(security, "is_tor", False)
-                else (security.proxy_url or "proxy")]
-        if security.impersonate:
-            bits.append(f"impersonate={security.impersonate}")
+        # Jangan mengaku "proxy" kalau tak ada proxy — baris ini dipakai
+        # operator untuk memutuskan apakah aman menembak target.
+        if getattr(security, "is_tor", False):
+            bits = ["Tor"]
+        elif security.proxy_url:
+            bits = [security.proxy_url]
+        else:
+            bits = ["TANPA proxy — IP ASLI terlihat target"]
+        bits.append(security.transport_name())
         if getattr(security, "rotate_every", 0):
             bits.append(f"rotate/{security.rotate_every}")
         sec_desc = "AKTIF (" + ", ".join(bits) + ")"
@@ -1117,11 +1759,16 @@ def main():
 
     # --- PRETEST anonimitas: tembak situs cek SEBELUM menyentuh endpoint asli,
     #     supaya kalau anonimitas bocor kita berhenti sebelum membocorkan diri.
+    _REAL_IP = None
     if security and not args.no_pretest:
         stage("Pretest anonimitas (check.torproject.org, ipinfo.io, "
               "tls.browserleaks.com)")
         try:
-            text, ok = security.selftest_live()
+            # IP asli diambil SEKALI di sini lalu dipakai ulang oleh semua
+            # percobaan pretest DAN semua worker — tak membongkar diri berulang.
+            _REAL_IP = seclayer.capture_real_ip()
+            text, ok = seclayer.pretest_with_retry(
+                security, real_ip=_REAL_IP, tries=3, log=log)
         except Exception as e:  # noqa: BLE001
             log(f"pretest gagal: {type(e).__name__}: {e}", "ERR")
             if not args.force:
@@ -1133,17 +1780,16 @@ def main():
         for ln in text.splitlines():
             log(ln, "+", indent=1)
         if not ok and not args.force:
-            log("Anonimitas BELUM aman — dump dibatalkan agar kamu tak "
-                "membocorkan diri. Perbaiki, atau pakai --force bila sengaja.",
-                "ERR")
+            log("Anonimitas BELUM aman setelah 3 exit node berbeda — dump "
+                "dibatalkan agar kamu tak membocorkan diri. Cek Tor jalan & "
+                "jaringan tak memblokirnya; --force hanya bila sengaja.", "ERR")
             REQLOG.close()
             sys.exit(2)
         if not ok:
             log("Anonimitas gagal tapi --force diberikan; lanjut.", "!")
 
-    _REAL_IP = None
     validate_workers(args.workers, has_remote=bool(security and security.proxy_url))
-    if use_secure and args.workers > 1:
+    if use_secure and args.workers > 1 and _REAL_IP is None:
         _REAL_IP = seclayer.capture_real_ip()
 
     sink = None
@@ -1193,6 +1839,16 @@ def main():
             ensured.add(target)
             log(f"=== DB `{db}` -> `{target}` ===")
 
+            # Tabel bookkeeping disiapkan SEBELUM pass skema — pass itu sudah
+            # memakai ddl_cache untuk menghindari SHOW CREATE berulang.
+            sink.ensure_catalog()
+            sink.ensure_ddl_cache()
+            if args.rediscover:
+                sink.clear_ddl()
+            catalog = {} if (args.fresh or args.rediscover) \
+                else sink.load_catalog()
+            ddl_cache = sink.load_ddl()
+
             tables = discover_tables(t, db)
             base = [name for name, ttype in tables if ttype != "VIEW"]
             views = [name for name, ttype in tables if ttype == "VIEW"]
@@ -1203,8 +1859,32 @@ def main():
                 stage(f"Buat {len(base)} tabel di `{target}`", indent=1)
                 for name in base:
                     _STAGE["desc"] = f"buat tabel `{name}`"
-                    sink.execute(idempotent_ddl(
-                        get_create(t, db, name, False), False))
+                    raw = ddl_cached(sink, ddl_cache, name, "TABLE",
+                                     lambda n=name: get_create(t, db, n, False))
+                    sink.execute(idempotent_ddl(raw, False))
+
+                # 1a2) stored routine SEBELUM view: view yang memanggil stored
+                #      function tak bisa dibuat kalau fungsinya belum ada.
+                routines = discover_routines(t, db)
+                if routines:
+                    stage(f"Buat {len(routines)} stored routine", indent=1)
+                    r_failed = {}
+                    for rname, rtype in routines:
+                        _STAGE["desc"] = f"buat {rtype} `{rname}`"
+                        try:
+                            raw = ddl_cached(
+                                sink, ddl_cache, rname, str(rtype).upper(),
+                                lambda n=rname, k=rtype: get_create_routine(
+                                    t, db, n, k))
+                            sink.execute(f"DROP {rtype} IF EXISTS `{rname}`")
+                            sink.execute(raw)
+                        except Exception as e:  # noqa: BLE001
+                            r_failed[rname] = e
+                    log(f"{len(routines) - len(r_failed)} rutin dibuat"
+                        + (f", {len(r_failed)} gagal" if r_failed else ""),
+                        "+", 2)
+                    for rname in list(r_failed)[:5]:
+                        log(f"`{rname}`: {r_failed[rname]}", "!", 3)
 
                 # 1b) view: ambil semua DDL dulu, lalu ULANG-COBA buat sampai
                 #     tak ada kemajuan. View yg berhasil membuka jalan bagi yg
@@ -1215,8 +1895,9 @@ def main():
                     ddl = {}
                     for name in views:
                         _STAGE["desc"] = f"SHOW CREATE VIEW `{name}`"
-                        ddl[name] = idempotent_ddl(
-                            get_create(t, db, name, True), True)
+                        raw = ddl_cached(sink, ddl_cache, name, "VIEW",
+                                         lambda n=name: get_create(t, db, n, True))
+                        ddl[name] = idempotent_ddl(raw, True)
 
                     _ok, failed = create_views_with_retry(sink, ddl)
                     if failed:
@@ -1227,20 +1908,37 @@ def main():
                             log(f"`{name}`: {failed[name]}", "!", 3)
                 log("schema siap", "+", 1)
 
-            stage(f"Hitung baris {len(base)} tabel (sumber & tujuan)", indent=1)
-            src_counts, deferred = {}, []
-            for name in base:
-                _STAGE["desc"] = f"COUNT(*) `{name}`"
-                try:
-                    src_counts[name] = table_count(t, db, name)
-                except Exception as e:  # noqa: BLE001
-                    log(f"COUNT(*) `{name}` tetap gagal setelah retry: "
-                        f"{type(e).__name__}: {e}", "!", 2)
-                    log("tabel ini DITUNDA (dilewati run ini, dicoba lagi saat "
-                        "kamu jalankan ulang / resume).", "!", 2)
-                    deferred.append(name)
-            base = [n for n in base if n not in deferred]   # dump yg terhitung
+            # --- KATALOG: discovery sekali, dipakai ulang tiap resume --------
+            # Entri "tak terenumerasi" yang diprobe dengan --key-cap LEBIH
+            # RENDAH dihitung sebagai belum ada, supaya menaikkan cap otomatis
+            # memicu probe ulang tabel itu saja (bukan seluruh katalog).
+            n_have = sum(1 for n in base
+                         if n in catalog
+                         and not stale_probe(catalog[n], args.key_cap))
+            if n_have == len(base):
+                log(f"katalog dipakai ulang untuk {len(base)} tabel — "
+                    f"discovery dilewati (sumber diasumsikan statis; "
+                    f"--rediscover untuk memaksa ulang)", "+", 1)
+                deferred = []
+            else:
+                if n_have:
+                    log(f"katalog sebagian: {n_have}/{len(base)} tabel sudah "
+                        f"ada, {len(base) - n_have} perlu discovery", "+", 1)
+                stage(f"Discovery {len(base) - n_have} tabel (disimpan per "
+                      f"tabel; aman dari interupsi)", indent=1)
+                catalog, deferred = ensure_catalog_entries(
+                    t, db, base, sink, key_cap=args.key_cap,
+                    existing=catalog, log=log)
+                n_part = sum(1 for e in catalog.values() if e.key_partitions)
+                log(f"katalog: {len(catalog)} tabel"
+                    + (f", {n_part} diberi batas partisi nilai" if n_part
+                       else ""), "+", 1)
+
+            base = [n for n in base if n not in deferred]
+            src_counts = {n: catalog[n].src_rows for n in base}
+            avg_len = {n: catalog[n].avg_row_len for n in base}
             grand = sum(src_counts.values())
+            grand_bytes = total_source_bytes(catalog, base)
             done0 = sum(sink.count_dest(n) for n in base)
             log(f"sumber={grand} baris, sudah di tujuan={done0}, "
                 f"sisa={grand - done0}"
@@ -1257,7 +1955,9 @@ def main():
                           f"~{src_counts[name]} baris", indent=1)
                     columns = discover_columns(t, db, name)
                     dump_table_data(t, db, name, columns, sink, args.batch,
-                                    progress, src_counts[name])
+                                    progress, src_counts[name],
+                                    avg_row_len=avg_len.get(name, 0),
+                                    target_bytes=args.target_bytes)
                 progress.close()
             else:
                 # --- jalur paralel (LIVE dashboard; tidak pakai Progress bar) ---
@@ -1266,13 +1966,30 @@ def main():
                 # Aktifkan dashboard paralel (bila --live)
                 LIVE.enable_parallel(f"{db} → {target}", args.workers)
                 LIVE.set_total(grand)
+                LIVE.set_total_bytes(grand_bytes)
+                # Resume: apa yang SUDAH ada di tujuan ikut ditampilkan,
+                # supaya run lanjutan tak terlihat mulai dari 0%.
+                done_bytes0 = sum(
+                    sink.count_dest(n) * (catalog[n].avg_row_len or 0)
+                    for n in base)
+                LIVE.seed_done(done0, done_bytes0)
                 sink.ensure_checkpoint()
-                metas = [build_table_meta(t, db, name, src_counts[name])
+                metas = [build_table_meta(t, db, name, src_counts[name],
+                                          catalog=catalog.get(name))
                          for name in base]
-                plan = PL.build_plan(metas, args.batch)
-                # buang jendela pk_range yang sudah tercatat checkpoint (resume)
+                plan = PL.build_plan(metas, args.batch,
+                                     target_bytes=args.target_bytes)
+                lanes = {}
+                for _t in plan:
+                    lanes[_t.lane] = lanes.get(_t.lane, 0) + 1
+                serial = lanes.get("keyset", 0) + lanes.get("offset", 0)
+                log(f"{len(plan)} task dari {len(base)} tabel "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(lanes.items()))
+                    + (f" — {serial} tabel TIDAK paralel" if serial else ""),
+                    "+", 1)
+                # buang partisi yang sudah tercatat checkpoint (resume)
                 resumed = []
-                done_cache = {}
+                done_cache, done_kv_cache = {}, {}
                 for task in plan:
                     if task.lane == "pk_range":
                         done = done_cache.get(task.table)
@@ -1281,6 +1998,18 @@ def main():
                             done_cache[task.table] = done
                         if (task.lo, task.hi) in done:
                             continue
+                    elif task.lane in ("key_range", "key_span"):
+                        dkv = done_kv_cache.get(task.table)
+                        if dkv is None:
+                            dkv = sink.load_done_kv(task.table)
+                            done_kv_cache[task.table] = dkv
+                        if task.lane == "key_span":
+                            if (str(task.lo), str(task.hi)) in dkv:
+                                continue
+                        else:
+                            keys = task.key_values or []
+                            if keys and (str(keys[0]), str(keys[-1])) in dkv:
+                                continue
                     resumed.append(task)
 
                 def _make_client(_wid):
@@ -1292,7 +2021,8 @@ def main():
                         rotate_every=args.rotate_every, rotate_mode=args.rotate_mode,
                         opsec_strict=args.opsec_strict, jitter_dist=args.jitter_dist)
                     if not PL.pretest_worker(sec_w, real_ip=_REAL_IP,
-                                             tries=3, log=log):
+                                             tries=3, log=log,
+                                             enabled=not args.no_pretest):
                         raise RuntimeError(
                             f"worker {_wid}: pretest anonimitas gagal 3x")
                     return Tarik(endpoint, kunci=args.kunci, verify=args.verify,
@@ -1312,7 +2042,8 @@ def main():
                     resumed, make_client=_make_client, sink=sink,
                     nworkers=args.workers, batch=args.batch,
                     on_rows=LIVE.add_rows, stop_flag=_STOP, log=log,
-                    dash=LIVE)
+                    dash=LIVE, target_bytes=args.target_bytes,
+                    on_bytes=LIVE.add_bytes)
                 if summary["fatal"] is not None:
                     raise summary["fatal"]
                 if summary["deferred"]:

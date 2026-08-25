@@ -49,28 +49,39 @@ def pk_windows(min_pk, max_pk, batch):
 class DumpTask:
     db: str
     table: str
-    lane: str                  # "pk_range" | "keyset" | "offset"
+    lane: str                  # "pk_range" | "key_range" | "keyset" | "offset"
     columns: list              # [(name, data_type), ...]
     est_rows: int
-    pk_col: str = None         # pk_range & keyset
+    pk_col: str = None         # pk_range, key_range & keyset
     pk_cols: list = None       # keyset (composite ok)
     lo: int = None             # pk_range half-open [lo, hi)
     hi: int = None
+    key_values: list = None    # key_range: potongan nilai kunci (inklusif)
+    avg_row_len: int = 0       # AVG_ROW_LENGTH -> tebakan awal ukuran batch
     resume_after: int = None   # keyset: precomputed MAX(pk) already in dest (None = start from beginning)
     resume_offset: int = 0     # offset: precomputed COUNT(*) already in dest
 
 
-def build_plan(metas, batch):
+def build_plan(metas, batch, target_bytes=None):
     """metas: list of dict {db, table, pk_cols, col_types, columns, rows,
-    min_pk, max_pk}. Hasilkan daftar DumpTask, diurutkan est_rows menurun (LPT)
-    supaya tabel raksasa mulai duluan & ekor kecil."""
+    min_pk, max_pk, key_partitions, avg_row_len}. Hasilkan daftar DumpTask,
+    diurutkan est_rows menurun (LPT) supaya tabel raksasa mulai duluan.
+
+    `target_bytes` membuat ukuran partisi ditentukan PER TABEL dari
+    AVG_ROW_LENGTH: tabel lebar dapat potongan lebih kecil daripada tabel sempit
+    walau --batch sama, karena yang menyebabkan timeout adalah byte."""
+    D = _fmt()
     tasks = []
     for m in metas:
         lane = choose_lane(m["pk_cols"], m["col_types"])
+        avg = m.get("avg_row_len", 0) or 0
+        tbatch = batch
+        if target_bytes and avg:
+            tbatch = D.rows_for_target_bytes(avg, target_bytes, ceiling=batch)
         common = dict(db=m["db"], table=m["table"], lane=lane,
-                      columns=m["columns"])
+                      columns=m["columns"], avg_row_len=avg)
         if lane == "pk_range":
-            wins = pk_windows(m["min_pk"], m["max_pk"], batch)
+            wins = pk_windows(m["min_pk"], m["max_pk"], tbatch)
             # est per-window: bagi rata (perkiraan; cuma untuk urutan/progress)
             per = max(1, m["rows"] // max(1, len(wins))) if wins else m["rows"]
             if not wins:                       # tabel kosong -> satu task hampa
@@ -80,12 +91,93 @@ def build_plan(metas, batch):
                 tasks.append(DumpTask(est_rows=per, pk_col=m["pk_cols"][0],
                                       lo=lo, hi=hi, **common))
         elif lane == "keyset":
-            tasks.append(DumpTask(est_rows=m["rows"], pk_col=m["pk_cols"][0],
-                                  pk_cols=list(m["pk_cols"]), **common))
+            # Naikkan ke key_range bila probe runtime berhasil mengenumerasi
+            # nilai kunci: keyset = SATU task per tabel, jadi tabel besar hanya
+            # dikerjakan satu worker sementara worker lain kehabisan kerja.
+            parts = m.get("key_partitions")
+            if parts:
+                chunks = partition_keys(parts, m["rows"], tbatch)
+                per = max(1, m["rows"] // max(1, len(chunks)))
+                kw = dict(common, lane="key_range")
+                for ch in chunks:
+                    tasks.append(DumpTask(est_rows=per, pk_col=m["pk_cols"][0],
+                                          key_values=ch, **kw))
+            elif m.get("key_bounds"):
+                # Kardinalitas terlalu besar untuk dienumerasi, tapi batas hasil
+                # sampling sudah cukup untuk membelah tabel.
+                spans = spans_from_boundaries(m["key_bounds"])
+                per = max(1, m["rows"] // max(1, len(spans)))
+                kw = dict(common, lane="key_span")
+                for lo, hi in spans:
+                    tasks.append(DumpTask(est_rows=per, pk_col=m["pk_cols"][0],
+                                          pk_cols=list(m["pk_cols"]),
+                                          lo=lo, hi=hi, **kw))
+            else:
+                tasks.append(DumpTask(est_rows=m["rows"],
+                                      pk_col=m["pk_cols"][0],
+                                      pk_cols=list(m["pk_cols"]), **common))
         else:  # offset
             tasks.append(DumpTask(est_rows=m["rows"], **common))
     tasks.sort(key=lambda t: t.est_rows, reverse=True)
     return tasks
+
+
+def partition_keys(values, src_rows, batch):
+    """Bagi daftar nilai kunci TERURUT jadi potongan contiguous, masing-masing
+    kira-kira `batch` baris.
+
+    `values` = nilai DISTINCT kolom PK terdepan, hasil probe runtime (lihat
+    discover_key_partitions). Ukuran potongan diturunkan dari rata-rata baris
+    per kunci, bukan dari jumlah worker: yang membatasi adalah besar payload,
+    bukan jumlah thread. Kalau satu kunci saja sudah melebihi batch, potongan
+    minimal 1 kunci dan sisanya urusan AIMD."""
+    values = list(values)
+    if not values:
+        return []
+    rows_per_key = max(1, int(src_rows) // max(1, len(values)))
+    per_chunk = max(1, int(batch) // rows_per_key)
+    return [values[i:i + per_chunk] for i in range(0, len(values), per_chunk)]
+
+
+def spans_from_boundaries(boundaries):
+    """Nilai batas -> rentang half-open `(lo, hi]`, None = tak terbatas.
+
+    Untuk membelah tabel jadi N bagian kita hanya butuh N-1 nilai batas, bukan
+    seluruh nilai kunci — itulah bedanya dengan `key_range` yang mengenumerasi
+    semuanya dan mentok pada kardinalitas ratusan ribu.
+
+    Rentang `lo < lead <= hi` membuat baris yang BERBAGI nilai lead selalu
+    mendarat di tepat satu span, jadi cakupannya utuh tanpa asumsi keunikan."""
+    b = list(boundaries)
+    if not b:
+        return [(None, None)]
+    spans = [(None, b[0])]
+    spans += [(b[i], b[i + 1]) for i in range(len(b) - 1)]
+    spans.append((b[-1], None))
+    return spans
+
+
+def split_keys(key_values):
+    """Belah satu potongan kunci jadi dua. None bila tinggal satu kunci —
+    di titik itu timeout bukan lagi soal jumlah kunci."""
+    if len(key_values) <= 1:
+        return None
+    mid = len(key_values) // 2
+    return [key_values[:mid], key_values[mid:]]
+
+
+def split_window(lo, hi):
+    """Belah jendela PK half-open [lo,hi) jadi dua bagian setara.
+
+    Untuk lane pk_range, jendela ADALAH satuan checkpoint — jadi 'mengecilkan
+    batch' di sini berarti membelah jendela, bukan mengubah LIMIT. Kembalikan
+    None bila sudah tak bisa dibelah (lebar <= 1): di titik itu timeout bukan
+    lagi soal ukuran payload dan harus dilaporkan apa adanya."""
+    lo, hi = int(lo), int(hi)
+    if hi - lo <= 1:
+        return None
+    mid = lo + (hi - lo) // 2
+    return [(lo, mid), (mid, hi)]
 
 
 def remaining_windows(windows, done_set):
@@ -110,7 +202,13 @@ class WriteItem:
     table: str
     insert_sql: str
     nrows: int
-    done_key: tuple = None     # (lo, hi) untuk pk_range; None untuk offset/keyset
+    done_key: tuple = None     # (lo, hi) untuk pk_range/key_range; None lainnya
+    done_kind: str = "pk"      # "pk" (batas integer) | "kv" (batas nilai kunci)
+    # DUA hitungan byte yang berbeda, sengaja tak dicampur:
+    #   src_bytes  = perkiraan byte SUMBER (baris x AVG_ROW_LENGTH) -> posisi
+    #   wire_bytes = byte JSON NYATA di jaringan -> kecepatan unduh
+    src_bytes: int = 0
+    wire_bytes: int = 0
 
 
 _SENTINEL = object()
@@ -120,11 +218,17 @@ class Writer(threading.Thread):
     """Konsumen tunggal: memiliki SATU koneksi sink, menulis serial, lalu
     mencatat checkpoint (data-dulu-baru-checkpoint). Error pertama disimpan &
     menghentikan penulisan berikutnya."""
-    def __init__(self, sink, q, on_rows=None):
+    def __init__(self, sink, q, on_rows=None, on_bytes=None, abort=None):
         super().__init__(daemon=True)
         self.sink = sink
         self.q = q
+        # Diset saat penulisan pertama gagal. Tanpa ini, antrean tetap dikuras
+        # tanpa menulis: progres membeku, worker terus menembak jaringan untuk
+        # data yang dibuang, dan error baru terlihat setelah semuanya selesai —
+        # bagi operator tak bisa dibedakan dari hang.
+        self.abort = abort
         self.on_rows = on_rows or (lambda n: None)
+        self.on_bytes = on_bytes or (lambda src, wire: None)
         self.error = None
         self.written = 0
 
@@ -139,11 +243,18 @@ class Writer(threading.Thread):
                 self.sink.execute(item.insert_sql)
                 if item.done_key is not None:
                     lo, hi = item.done_key
-                    self.sink.record_done(item.table, lo, hi, item.nrows)
+                    if item.done_kind == "kv":
+                        self.sink.record_done_kv(item.table, lo, hi, item.nrows)
+                    else:
+                        self.sink.record_done(item.table, lo, hi, item.nrows)
                 self.written += item.nrows
                 self.on_rows(item.nrows)
+                self.on_bytes(item.src_bytes, item.wire_bytes)
             except Exception as e:      # noqa: BLE001
-                self.error = e
+                if self.error is None:
+                    self.error = e
+                    if self.abort is not None:
+                        self.abort.set()
             finally:
                 self.q.task_done()
 
@@ -174,60 +285,208 @@ def _col_list(columns):
     return ", ".join(f"`{c[0]}`" for c in columns)
 
 
-def fetch_pk_range(client, task):
-    """Satu jendela PK -> satu WriteItem (INSERT IGNORE). Generator (0 atau 1)."""
+def fetch_pk_range(client, task, lo=None, hi=None):
+    """Satu jendela PK -> satu WriteItem (INSERT IGNORE).
+
+    Kalau jendela terlalu lebar sampai endpoint timeout, jendela DIBELAH dan
+    tiap belahan dicoba sendiri — tiap belahan juga dicatat sendiri di
+    _dumpster_done. Konsekuensi resume: kunci jendela induk tak akan cocok lagi,
+    jadi jendela itu diambil ulang saat resume; aman karena INSERT IGNORE
+    membuatnya idempotent."""
+    D = _fmt()
+    lo = task.lo if lo is None else lo
+    hi = task.hi if hi is None else hi
     cols = _col_list(task.columns)
     sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
-           f"WHERE `{task.pk_col}` >= {task.lo} AND `{task.pk_col}` < {task.hi} "
+           f"WHERE `{task.pk_col}` >= {lo} AND `{task.pk_col}` < {hi} "
            f"ORDER BY `{task.pk_col}`")
-    rows = client.query(sql)
+    try:
+        rows = client.query(sql)
+    except D.QueryTimeout:
+        halves = split_window(lo, hi)
+        if halves is None:
+            raise                      # satu nilai PK pun timeout: bukan ukuran
+        for a, b in halves:
+            yield from fetch_pk_range(client, task, a, b)
+        return
     if not rows:
         # tetap catat jendela kosong sebagai 'done' supaya resume tak mengulang
-        yield WriteItem(task.table, "SELECT 1", 0, (task.lo, task.hi))
+        yield WriteItem(task.table, "SELECT 1", 0, (lo, hi))
         return
     vals = _values_clause(rows, task.columns)
-    insert = (f"INSERT IGNORE INTO `{task.table}` ({_col_list(task.columns)}) "
-              f"VALUES\n{vals}")
-    yield WriteItem(task.table, insert, len(rows), (task.lo, task.hi))
+    insert = (f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}")
+    yield WriteItem(task.table, insert, len(rows), (lo, hi), "pk",
+                    src_bytes=len(rows) * (task.avg_row_len or 0),
+                    wire_bytes=_measured(client) or 0)
 
 
-def fetch_keyset(client, task, batch):
+def _controller(task, batch, target_bytes):
+    """BatchController untuk satu task: ceiling = --batch operator, titik
+    awal ditebak dari AVG_ROW_LENGTH tabel ini, lalu dikoreksi dari byte
+    respons nyata."""
+    D = _fmt()
+    start = None
+    if target_bytes and task.avg_row_len:
+        start = D.rows_for_target_bytes(task.avg_row_len, target_bytes,
+                                        ceiling=batch)
+    return D.BatchController(batch, target_bytes=target_bytes, start=start)
+
+
+def _measured(client):
+    """Byte respons terakhir dari klien ini (per-worker, aman lintas thread)."""
+    return getattr(client, "last_resp_bytes", None)
+
+
+def fetch_key_range(client, task, batch, keys=None):
+    """Satu potongan nilai kunci -> satu WriteItem (INSERT IGNORE).
+
+    Rentang INKLUSIF di kedua ujung karena potongan ini memiliki persis
+    kunci-kunci tersebut, apa pun tipenya. Batas dikutip lewat sql_lit sehingga
+    varchar/tanggal/desimal aman. Kalau terlalu besar dan endpoint timeout,
+    potongan DIBELAH — tiap belahan di-checkpoint sendiri."""
+    D = _fmt()
+    keys = task.key_values if keys is None else keys
+    if not keys:
+        return
+    lo, hi = keys[0], keys[-1]
+    cols = _col_list(task.columns)
+    sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
+           f"WHERE `{task.pk_col}` >= {D.sql_lit(lo)} "
+           f"AND `{task.pk_col}` <= {D.sql_lit(hi)} "
+           f"ORDER BY `{task.pk_col}`")
+    try:
+        rows = client.query(sql)
+    except D.QueryTimeout:
+        halves = split_keys(keys)
+        if halves is None:
+            raise                 # satu kunci pun tak muat: bukan soal ukuran
+        for half in halves:
+            yield from fetch_key_range(client, task, batch, half)
+        return
+    if not rows:
+        yield WriteItem(task.table, "SELECT 1", 0, (lo, hi), "kv")
+        return
+    vals = _values_clause(rows, task.columns)
+    insert = f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}"
+    yield WriteItem(task.table, insert, len(rows), (lo, hi), "kv",
+                    src_bytes=len(rows) * (task.avg_row_len or 0),
+                    wire_bytes=_measured(client) or 0)
+
+
+def fetch_key_span(client, task, batch, target_bytes=None):
+    """Satu span `(lo, hi]` -> WriteItem per halaman, ditutup satu penanda
+    checkpoint.
+
+    Paginasi memakai LIMIT/OFFSET DI DALAM span dan diurutkan pada SELURUH PK.
+    Offset-nya terbatas oleh besar span (≈ baris/parts), jadi tak ada biaya
+    OFFSET dalam O(N²) seperti lane `offset`. Berbeda dari `keyset`, tak ada
+    asumsi bahwa kolom terdepan unik — itulah yang membuat keyset melewatkan
+    baris pada PK komposit."""
+    D = _fmt()
+    cols = _col_list(task.columns)
+    order = ", ".join(f"`{c}`" for c in (task.pk_cols or [task.pk_col]))
+    conds = []
+    if task.lo is not None:
+        conds.append(f"`{task.pk_col}` > {D.sql_lit(task.lo)}")
+    if task.hi is not None:
+        conds.append(f"`{task.pk_col}` <= {D.sql_lit(task.hi)}")
+    where = ("WHERE " + " AND ".join(conds) + " ") if conds else ""
+
+    pk_cols = task.pk_cols or [task.pk_col]
+    col_types = {c[0]: c[1] for c in task.columns}
+    ctl = _controller(task, batch, target_bytes)
+    cursor = None
+    while True:
+        # Kursor tuple PK PENUH, bukan OFFSET. OFFSET memaksa server memindai
+        # lalu MEMBUANG `offset` baris tiap halaman (O(N^2) di dalam span);
+        # perbandingan tuple bisa di-seek langsung lewat indeks PK. PK penuh
+        # itu unik, jadi tak ada baris terlewat maupun dobel.
+        cond = list(conds)
+        if cursor is not None:
+            lhs = ", ".join(f"`{c}`" for c in pk_cols)
+            rhs = ", ".join(D.fmt_value(cursor[c], col_types.get(c))
+                            for c in pk_cols)
+            cond.append(f"({lhs}) > ({rhs})")
+        w = ("WHERE " + " AND ".join(cond) + " ") if cond else ""
+        sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
+               f"{w}ORDER BY {order} LIMIT {ctl.current()}")
+        try:
+            rows = client.query(sql)
+        except D.QueryTimeout:
+            if ctl.at_floor():
+                raise
+            ctl.on_timeout()
+            continue
+        ctl.on_success(nrows=len(rows), nbytes=_measured(client))
+        if not rows:
+            break
+        vals = _values_clause(rows, task.columns)
+        insert = f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}"
+        yield WriteItem(task.table, insert, len(rows), None, "pk",
+                        src_bytes=len(rows) * (task.avg_row_len or 0),
+                        wire_bytes=_measured(client) or 0)
+        cursor = rows[-1]
+    # penanda: span selesai -> resume melewatinya utuh
+    yield WriteItem(task.table, "SELECT 1", 0, (task.lo, task.hi), "kv")
+
+
+def fetch_keyset(client, task, batch, target_bytes=None):
     """Whole-table keyset sekuensial. Resume dari task.resume_after (precomputed
     MAX(pk) tujuan). Generator menghasilkan WriteItem per batch (done_key None ->
     resume via MAX(pk))."""
+    D = _fmt()
+    ctl = _controller(task, batch, target_bytes)
     last = task.resume_after
     cols = _col_list(task.columns)
     while True:
         cond = "" if last is None else f"WHERE `{task.pk_col}` > {_lit(last)} "
         sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
-               f"{cond}ORDER BY `{task.pk_col}` LIMIT {batch}")
-        rows = client.query(sql)
+               f"{cond}ORDER BY `{task.pk_col}` LIMIT {ctl.current()}")
+        try:
+            rows = client.query(sql)
+        except D.QueryTimeout:
+            if ctl.at_floor():
+                raise
+            ctl.on_timeout()
+            continue                   # ulangi kursor yang sama, lebih kecil
+        ctl.on_success(nrows=len(rows), nbytes=_measured(client))
         if not rows:
             return
         vals = _values_clause(rows, task.columns)
         insert = (f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}")
-        yield WriteItem(task.table, insert, len(rows), None)
+        yield WriteItem(task.table, insert, len(rows), None, "pk",
+                        src_bytes=len(rows) * (task.avg_row_len or 0),
+                        wire_bytes=_measured(client) or 0)
         last = rows[-1][task.pk_col]
 
 
-def fetch_offset(client, task, batch):
+def fetch_offset(client, task, batch, target_bytes=None):
     """Whole-table OFFSET sekuensial. Resume dari task.resume_offset (precomputed
     COUNT(*) tujuan)."""
-    from itertools import count
     D = _fmt()
     n_cols = len(task.columns)
     order = D.order_by_clause(None, n_cols)   # no PK -> positional order
     cols = _col_list(task.columns)
+    ctl = _controller(task, batch, target_bytes)
     offset = task.resume_offset
-    for _ in count():
+    while True:
         sql = (f"SELECT {cols} FROM `{task.db}`.`{task.table}` "
-               f"ORDER BY {order} LIMIT {batch} OFFSET {offset}")
-        rows = client.query(sql)
+               f"ORDER BY {order} LIMIT {ctl.current()} OFFSET {offset}")
+        try:
+            rows = client.query(sql)
+        except D.QueryTimeout:
+            if ctl.at_floor():
+                raise
+            ctl.on_timeout()
+            continue                   # ulangi offset yang sama, lebih kecil
+        ctl.on_success(nrows=len(rows), nbytes=_measured(client))
         if not rows:
             return
         vals = _values_clause(rows, task.columns)
         insert = (f"INSERT INTO `{task.table}` ({cols}) VALUES\n{vals}")
-        yield WriteItem(task.table, insert, len(rows), None)
+        yield WriteItem(task.table, insert, len(rows), None, "pk",
+                        src_bytes=len(rows) * (task.avg_row_len or 0),
+                        wire_bytes=_measured(client) or 0)
         offset += len(rows)
 
 
@@ -242,12 +501,24 @@ def _lit(v):
 # Per-worker security & pretest
 # ---------------------------------------------------------------------------
 
-def pretest_worker(security, real_ip, tries=3, log=None):
+def pretest_worker(security, real_ip, tries=3, log=None, enabled=True):
     """Pretest anonimitas untuk SATU worker. Coba sampai `tries` kali; pada
-    setiap kegagalan, rotasi identitas (circuit baru). Return True bila lolos."""
+    setiap kegagalan, rotasi identitas (circuit baru). Return True bila lolos.
+
+    Mode RINGAN (satu request, bukan tiga): gerbangnya cuma 'benar lewat Tor'
+    dan 'IP exit != IP asli', dan check.torproject.org memberi keduanya
+    sekaligus. Lihat SecurityLayer.selftest_live(light=...).
+
+    `enabled=False` (dari --no-pretest) melewati gerbang ini sepenuhnya. Dulu
+    flag itu hanya melewati pretest GLOBAL sementara gerbang per-worker tetap
+    jalan — flag-nya berbohong, dan mode paralel mustahil dijalankan di
+    lingkungan tanpa exit anonim sungguhan. Default tetap MENYALA."""
+    if not enabled:
+        return True
     log = log or (lambda *a, **k: None)
     for attempt in range(1, tries + 1):
-        text, ok = security.selftest_live(reveal_real_ip=False, real_ip=real_ip)
+        text, ok = security.selftest_live(reveal_real_ip=False, real_ip=real_ip,
+                                          light=True)
         if ok:
             return True
         log(f"pretest worker gagal (percobaan {attempt}/{tries})", "!")
@@ -264,14 +535,18 @@ class _Abort(Exception):
     pass
 
 
-def _run_task(client, task, batch):
+def _run_task(client, task, batch, target_bytes=None):
     """Yield WriteItem untuk satu task sesuai lane-nya."""
     if task.lane == "pk_range":
         yield from fetch_pk_range(client, task)
+    elif task.lane == "key_range":
+        yield from fetch_key_range(client, task, batch)
+    elif task.lane == "key_span":
+        yield from fetch_key_span(client, task, batch, target_bytes)
     elif task.lane == "keyset":
-        yield from fetch_keyset(client, task, batch)
+        yield from fetch_keyset(client, task, batch, target_bytes)
     else:
-        yield from fetch_offset(client, task, batch)
+        yield from fetch_offset(client, task, batch, target_bytes)
 
 
 def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
@@ -291,7 +566,8 @@ def worker_loop(wid, make_client, task_q, write_q, batch, ctx):
         if dash is not None:
             dash.set_task(wid, task_label(task))
         try:
-            for item in _run_task(client, task, batch):
+            for item in _run_task(client, task, batch,
+                                  ctx.get("target_bytes")):
                 if ctx["abort"].is_set():
                     break
                 write_q.put(item)
@@ -355,20 +631,43 @@ def render_dashboard(state):
     hdr = f"┌ dumpster · {title} · {nworkers} workers ──── {mmss} ┐"
     lines = [hdr]
 
-    # Line 2 — overall bar
+    # Line 2 — overall bar, dalam BYTE.
+    # Baris tak sebanding satu sama lain (bisa beda 100x), jadi persentase
+    # berbasis baris menyesatkan dan ETA-nya ikut salah. Total byte sumber
+    # sudah diketahui dari DATA_LENGTH saat discovery.
+    # `*_base` = pekerjaan yang SUDAH ada di tujuan dari run sebelumnya. Ikut
+    # dihitung untuk posisi/persentase, TAPI tidak untuk kecepatan — kalau ikut
+    # dibagi elapsed, angka MB/s jadi fiksi dan ETA-nya ngawur.
+    bytes_base = state.get("bytes_base", 0) or 0
+    rows_base = state.get("rows_base", 0) or 0
+    session_bytes = state.get("bytes_done", 0) or 0
+    bytes_done = bytes_base + session_bytes
+    rows_done = rows_base + rows_done
+    grand_bytes = state.get("grand_bytes", 0) or 0
+    wire_bytes = state.get("wire_bytes", 0) or 0
+
     BAR_WIDTH = 15
-    pct = 0 if grand_total <= 0 else rows_done / grand_total * 100
+    pct = 0 if grand_bytes <= 0 else bytes_done / grand_bytes * 100
     fill = int(pct / 100 * BAR_WIDTH)
     bar = "█" * fill + "░" * (BAR_WIDTH - fill)
-    rd_h   = _prog.human_count(rows_done)
-    gt_h   = _prog.human_count(grand_total)
-    rate_h = _prog.human_count(int(rate))
-    overall = (f" overall  {bar}  {rd_h}/{gt_h}  {int(pct)}%"
-               f"   {rate_h}/s  ETA {eta}")
+    # Kecepatan yang ditampilkan = byte NYATA di jaringan (JSON), bukan byte
+    # sumber — itulah "kecepatan unduh" yang sebenarnya dialami.
+    wire_rate = (wire_bytes / elapsed) if elapsed > 0 else 0.0
+    # ETA dari laju byte SUMBER sesi INI (tanpa base), supaya konsisten dengan
+    # penyebutnya dan tak terdistorsi oleh warisan run sebelumnya.
+    src_rate = (session_bytes / elapsed) if elapsed > 0 else 0.0
+    eta_b = (_prog.fmt_eta((grand_bytes - bytes_done) / src_rate)
+             if src_rate > 0 and grand_bytes > 0 else eta)
+    overall = (f" overall  {bar}  {_prog.human_bytes(bytes_done)}/"
+               f"{_prog.human_bytes(grand_bytes)}  {int(pct)}%"
+               f"   {_prog.human_bytes(int(wire_rate))}/s wire"
+               f"  ETA {eta_b}")
     lines.append(overall)
 
-    # Line 3 — counters
-    lines.append(f" in-flight {in_flight}   retries {retries}   deferred {deferred}")
+    # Line 3 — counters + baris sebagai angka SEKUNDER
+    lines.append(f" in-flight {in_flight}   retries {retries}   "
+                 f"deferred {deferred}   rows {_prog.human_count(rows_done)}"
+                 f"/{_prog.human_count(grand_total)}")
 
     # Separator
     lines.append("─ workers " + "─" * 50)
@@ -399,13 +698,23 @@ def task_label(task):
         lo_s = f"{task.lo // 1000}k" if task.lo >= 1000 else str(task.lo)
         hi_s = f"{task.hi // 1000}k" if task.hi >= 1000 else str(task.hi)
         return f"{task.table}[{lo_s}:{hi_s}]"
+    if task.lane == "key_span":
+        lo = "MIN" if task.lo is None else str(task.lo)[:8]
+        hi = "MAX" if task.hi is None else str(task.hi)[:8]
+        return f"{task.table}({lo}:{hi}]"
+    if task.lane == "key_range":
+        keys = task.key_values or []
+        if not keys:
+            return f"{task.table}[]"
+        return f"{task.table}[{str(keys[0])[:8]}+{len(keys)}]"
     if task.lane == "keyset":
         return f"{task.table} (keyset)"
     return f"{task.table} (offset)"
 
 
 def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
-                 stop_flag, log, dash=None, queue_max=64):
+                 stop_flag, log, dash=None, queue_max=64, target_bytes=None,
+                 on_bytes=None):
     """Jalankan plan paralel. Return summary dict:
     {written, deferred:[...], fatal:Exception|None, paused:bool}."""
     task_q = queue.Queue()
@@ -413,17 +722,20 @@ def run_parallel(tasks, *, make_client, sink, nworkers, batch, on_rows,
         task_q.put(t)
     write_q = queue.Queue(maxsize=queue_max)
 
-    writer = Writer(sink, write_q, on_rows=on_rows)
+    abort = threading.Event()
+    writer = Writer(sink, write_q, on_rows=on_rows, on_bytes=on_bytes,
+                    abort=abort)
     writer.start()
 
     ctx = {
-        "abort": threading.Event(),
+        "abort": abort,
         "fatal": None,
         "deferred": set(),
         "lock": threading.Lock(),
         "stop_flag": stop_flag,
         "log": log,
         "dash": dash,
+        "target_bytes": target_bytes,
     }
 
     workers = [threading.Thread(

@@ -15,6 +15,15 @@ def human_count(n):
     return str(n)
 
 
+def human_bytes(n):
+    """Byte -> '512B' / '2.0KB' / '5.0MB' / '3.0GB'."""
+    n = int(n or 0)
+    for unit, size in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if n >= size:
+            return f"{n / size:.1f}{unit}"
+    return f"{n}B"
+
+
 def fmt_eta(seconds):
     if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "?"
