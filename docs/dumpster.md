@@ -224,7 +224,8 @@ disebut; argumen diteruskan apa adanya ke dumper):
 |---|---|
 | `_dumpster_catalog` | hasil discovery per tabel (baris, ukuran, batas partisi) |
 | `_dumpster_done` | jendela PK (`lo`/`hi` integer) yang sudah selesai |
-| `_dumpster_done_kv` | potongan nilai kunci yang sudah selesai (lane `key_range`) |
+| `_dumpster_done_kv` | potongan nilai kunci yang sudah selesai (lane `key_range`/`key_span`) |
+| `_dumpster_cursor` | posisi PK **di dalam** span yang belum selesai (lane `key_span`) |
 
 ---
 
@@ -245,12 +246,60 @@ disebut; argumen diteruskan apa adanya ke dumper):
 - **Resume** bertingkat, semuanya idempotent:
   - `_dumpster_catalog` → discovery dilewati (per tabel; lihat §1)
   - `_dumpster_done` / `_dumpster_done_kv` → partisi selesai dilewati
+  - `_dumpster_cursor` → span `key_span` yang terpotong lanjut dari halaman
+    terakhir, bukan dari awal span
+  - **rekonsiliasi frontier** → kalau tujuan ternyata memuat LEBIH JAUH dari
+    yang tercatat (run lama yang mengulang span tanpa pernah checkpoint),
+    titik lanjut diambil dari tuple PK terbesar yang benar-benar tersimpan di
+    span itu — setelah dibuktikan tak berlubang (§7d)
   - lane keyset/offset → lanjut dari `MAX(pk)` / `COUNT(*)` di tujuan
   Jalankan ulang perintah yang **sama** untuk melanjutkan.
 - **Pause**: Ctrl-C → selesaikan batch berjalan lalu berhenti (exit 130); rerun =
   lanjut. Ctrl-C kedua = abort segera; resume tetap aman.
 - **Mati paksa (SIGKILL) juga aman**: katalog ditulis per tabel, checkpoint
   ditulis setelah data commit, dan semua INSERT partisi memakai `INSERT IGNORE`.
+- **Granularitas resume = satu halaman.** Checkpoint span (`done_kv`) baru
+  ditulis saat span habis, jadi dulu span yang sedang jalan diulang DARI AWAL —
+  giga-byte ditarik ulang lewat Tor hanya untuk dibuang `INSERT IGNORE`. Kini
+  tiap halaman menitipkan posisi PK-nya ke `_dumpster_cursor` (ditulis SETELAH
+  datanya masuk, jadi kursor tak pernah mendahului data). Diukur: mematikan
+  paksa 4 worker lalu resume menarik ~0% data ulang; tanpa kursor ~30%.
+
+### 7d. Rekonsiliasi frontier
+
+Checkpoint hanya tahu sejauh mana run YANG MENULIS KURSOR berjalan. Tujuan bisa
+memuat jauh lebih banyak: sebelum ada `_dumpster_cursor`, tiap run mengulang
+span dari awal dan tak pernah mencatat apa pun — barisnya tetap masuk. Terukur
+pada `katam_new`: 113 juta baris `t2_katam` tersimpan, **0** span tercatat
+selesai, tiap kursor tertinggal 0,3-2,7 juta baris di belakang isi tujuan.
+Resume dari kursor saja berarti menarik ulang ~38 juta baris (±4 jam) yang
+semuanya dibuang `INSERT IGNORE`.
+
+Karena itu tiap span `key_span` direkonsiliasi saat resume:
+
+1. **Frontier** = tuple PK terbesar yang tersimpan di dalam span itu
+   (`ORDER BY pk DESC LIMIT 1` di bawah predikat rentang — satu seek, bukan
+   pemindaian).
+2. Kalau frontier sama dengan kursor tersimpan (keadaan normal), **tak ada
+   request sama sekali**.
+3. Kalau frontier lebih jauh, dibuktikan dulu: jumlah baris `(lo, frontier]`
+   di tujuan harus sama dengan di sumber. `span_where()` membangun predikat
+   untuk KEDUA sisi supaya perbandingannya sah.
+4. Cocok → frontier dipakai & disimpan sebagai kursor (jadi cek ini sekali
+   saja). Beda → **ada lubang**; melompat akan MELEWATI baris selamanya, jadi
+   kursor lama yang dipakai dan span itu dijalani ulang.
+
+Aman karena isi satu span selalu prefiks: satu span dimiliki satu worker, yang
+berjalan urut PK, dan writer berhenti pada kegagalan tulis pertama sehingga tak
+ada yang mendarat di seberang lubang. Yang bisa melanggar asumsi itu hanya
+batas span yang berubah antar-run — dan batas itu dipaku di `bounds_json`.
+
+- **Progres = yang tersimpan, bukan yang ditarik.** `INSERT IGNORE` membuang
+  duplikat diam-diam; kalau progres menghitung baris yang ditarik, angkanya
+  melar melewati isi tujuan dan run berikutnya — yang menghitung ulang dari
+  `COUNT(*)` — terlihat seperti MUNDUR. Writer memakai `affected_rows`, jadi
+  posisi selalu sama dengan isi tujuan. Byte **kawat** tidak dipotong: duplikat
+  tetap lewat kabel, dan kecepatan unduh mengukur jaringan.
 - Syarat resume benar: data sumber **statis** + `ORDER BY` deterministik
   (PK → else semua kolom).
 
@@ -264,8 +313,16 @@ Kegagalan transient **tidak** diperlakukan sama:
 |---|---|
 | **timeout** | payload kebesaran → batch dibagi dua, identitas & circuit **tetap** |
 | **koneksi putus** | socket baru, identitas & circuit **tetap** |
-| **HTTP 4xx/5xx** | fatal, tidak di-retry (jawaban nyata server = bug) |
+| **HTTP 504** | sama dengan timeout → batch dikecilkan, identitas **tetap** |
+| **HTTP 502/503/429** | gateway sibuk → backoff & ulangi sampai `--retries` habis |
+| **HTTP 4xx/5xx lain** | fatal, tidak di-retry (jawaban nyata server = bug) |
 | gagal berulang | baru rotasi identitas |
+
+Status gateway sengaja **tidak** ikut jalur fatal. 504 adalah peristiwa yang
+sama persis dengan timeout soket kita sendiri — upstream tak menjawab tepat
+waktu; yang berbeda hanya SIAPA yang melapor (proxy di depan target, bukan
+socket kita). Sebelum ini, satu 504 memasang `ctx["fatal"]` dan mematikan 20
+worker sekaligus setelah 8 menit kerja pada run `katam` yang nyata.
 
 Mengulang SQL yang sama setelah timeout hanya membakar timeout berikutnya, dan
 membuang circuit yang sehat justru memperlambat. Untuk lane `pk_range`/`key_range`
