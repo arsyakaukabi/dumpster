@@ -40,6 +40,31 @@ import urllib.request
 import urllib.error
 
 
+def register_as_library(name="blind_dump_http", module=None):
+    """Daftarkan modul ini di `sys.modules` dengan nama LIBRARY-nya.
+
+    File ini adalah entry point sekaligus library. Dijalankan sebagai skrip
+    namanya `__main__`; lalu `parallel.py` melakukan `import blind_dump_http`
+    — file yang SAMA, nama berbeda — dan Python memuatnya DUA KALI. Kelas dari
+    dua pemuatan itu BEDA OBJEK, jadi `except D.QueryTimeout` di lane fetch tak
+    pernah cocok dengan QueryTimeout yang dilempar `Tarik` milik `__main__`.
+
+    Efeknya seluruh jalur "kecilkan batch lalu ulangi" mati diam-diam di mode
+    paralel: tiap timeout (soket maupun HTTP 504) lolos ke handler umum
+    worker_loop dan MENGGUGURKAN tabelnya. Di run `katam` nyata: 20 worker
+    menunda `t2_katam` pada 504 PERTAMA, tepat setelah mencatat "batch akan
+    dikecilkan".
+
+    setdefault, bukan penugasan: kalau modul ini memang di-import normal
+    (tes, `python -m`), yang asli tak boleh diganggu."""
+    mod = module if module is not None else sys.modules[__name__]
+    sys.modules.setdefault(name, mod)
+    return sys.modules[name]
+
+
+register_as_library("blind_dump_http")
+
+
 # ---------------------------------------------------------------------------
 # Logging deskriptif: tiap baris bercap waktu + level + indent. Semua ke stderr
 # (stdout dipakai --list). _STAGE menyimpan "posisi sedang apa" untuk konteks

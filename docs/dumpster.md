@@ -324,6 +324,18 @@ waktu; yang berbeda hanya SIAPA yang melapor (proxy di depan target, bukan
 socket kita). Sebelum ini, satu 504 memasang `ctx["fatal"]` dan mematikan 20
 worker sekaligus setelah 8 menit kerja pada run `katam` yang nyata.
 
+**Jebakan identitas modul.** `blind_dump_http.py` adalah entry point sekaligus
+library: dijalankan sebagai skrip namanya `__main__`, lalu `parallel.py`
+meng-`import blind_dump_http` — file yang SAMA — sehingga Python memuatnya DUA
+KALI. Kelas hasil dua pemuatan itu beda objek, jadi `except D.QueryTimeout` di
+lane fetch tak pernah cocok dengan `QueryTimeout` yang dilempar `Tarik` milik
+`__main__`, dan SELURUH tabel di jalur ini mati diam-diam: tiap timeout lolos ke
+handler umum `worker_loop` dan MENGGUGURKAN tabelnya alih-alih mengecilkan
+batch. `register_as_library()` dipanggil saat modul dimuat untuk mendaftarkan
+`__main__` di `sys.modules` dengan nama library-nya. Diukur (endpoint lokal,
+`--timeout 2`, 4 worker): tanpa alias 9 tabel ditunda & 0 baris tersimpan;
+dengan alias 32 timeout, 0 ditunda, 400.000/400.000 baris.
+
 Mengulang SQL yang sama setelah timeout hanya membakar timeout berikutnya, dan
 membuang circuit yang sehat justru memperlambat. Untuk lane `pk_range`/`key_range`
 "mengecilkan batch" berarti **membelah partisi**, karena partisi adalah satuan
