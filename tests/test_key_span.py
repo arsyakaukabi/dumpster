@@ -192,9 +192,12 @@ def test_enumerated_keys_still_win_when_available():
     assert all(t.lane == "key_range" for t in plan)
 
 
-def test_without_either_it_stays_a_single_keyset_task():
+def test_without_either_it_stays_one_whole_table_span():
+    """Tanpa kunci terenumerasi maupun batas sampling: tetap satu task, tapi
+    lewat key_span tak terbatas — keyset melewatkan baris pada PK komposit."""
     plan = P.build_plan([_meta()], batch=1000)
-    assert len(plan) == 1 and plan[0].lane == "keyset"
+    assert len(plan) == 1 and plan[0].lane == "key_span"
+    assert (plan[0].lo, plan[0].hi) == (None, None)
 
 
 def test_span_tasks_carry_the_full_pk_for_ordering():

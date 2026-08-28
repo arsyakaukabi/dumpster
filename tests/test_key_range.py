@@ -202,11 +202,16 @@ def test_composite_pk_with_partitions_becomes_many_key_range_tasks():
     assert [v for t in plan for v in t.key_values] == [f"k{i}" for i in range(100)]
 
 
-def test_composite_pk_without_partitions_stays_a_single_keyset_task():
-    """Kardinalitas terlalu besar untuk dienumerasi -> perilaku lama."""
+def test_composite_pk_without_partitions_stays_one_whole_table_task():
+    """Kardinalitas terlalu besar untuk dienumerasi -> tetap SATU task.
+
+    Lane-nya `key_span` tak terbatas, bukan `keyset`: keyset berpaginasi dengan
+    `lead > terakhir` dan MELEWATKAN baris pada PK komposit yang lead-nya tak
+    unik. Lihat test_composite_keyset.py."""
     plan = P.build_plan([_meta(key_partitions=None)], batch=100)
     assert len(plan) == 1
-    assert plan[0].lane == "keyset"
+    assert plan[0].lane == "key_span"
+    assert (plan[0].lo, plan[0].hi) == (None, None)
 
 
 def test_plan_sizes_chunks_per_table_from_avg_row_length():

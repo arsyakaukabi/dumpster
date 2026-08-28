@@ -1087,8 +1087,18 @@ def reconcile_span_cursor(t, db, sink, task, log=None):
     w2 = span_where(task.pk_col, pk_cols, task.lo, task.hi,
                     upto=front, col_types=types)
     dest_n = sink.span_count(task.table, w2)
-    src_n = int(t.query(f"SELECT COUNT(*) AS c FROM `{db}`.`{task.table}` "
-                        f"{w2}")[0]["c"])
+    try:
+        src_n = int(t.query(f"SELECT COUNT(*) AS c FROM `{db}`.`{task.table}` "
+                            f"{w2}")[0]["c"])
+    except Exception as e:  # noqa: BLE001
+        # COUNT(*) pembanding bisa mahal (tabel puluhan juta baris) dan kena
+        # timeout gateway. Itu bukan alasan menjatuhkan SELURUH run di tahap
+        # resume: tanpa bukti, jangan melompat — jalani span itu seperti biasa.
+        if log:
+            log(f"`{task.table}` span ({task.lo}, {task.hi}]: verifikasi "
+                f"frontier gagal ({type(e).__name__}) — span dijalani ulang",
+                "!", 2)
+        return saved
     if dest_n != src_n:
         if log:
             log(f"`{task.table}` span ({task.lo}, {task.hi}]: tujuan {dest_n} "

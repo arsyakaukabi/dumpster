@@ -324,6 +324,20 @@ waktu; yang berbeda hanya SIAPA yang melapor (proxy di depan target, bukan
 socket kita). Sebelum ini, satu 504 memasang `ctx["fatal"]` dan mematikan 20
 worker sekaligus setelah 8 menit kerja pada run `katam` yang nyata.
 
+**PK komposit tak pernah boleh memakai `keyset`.** Lane itu berpaginasi dengan
+`WHERE lead > terakhir`, yang hanya benar kalau kolom terdepan UNIK. Pada PK
+komposit, begitu satu halaman berakhir di tengah kelompok baris yang berbagi
+nilai lead, sisa kelompok itu DILEWATI selamanya — dan saat resume `MAX(lead)`
+sudah berada di ujung tabel, jadi tabelnya terlihat SELESAI padahal bolong.
+Terukur pada endpoint nyata, tabel 360.000 baris dengan 36 baris per nilai lead:
+`keyset` mengembalikan 359.716 (hilang 284), `key_span` mengembalikan 360.000.
+Di `katam_new`.`t3_katam_lahan` (47,7 juta baris, 1,34 juta lead unik) gejalanya:
+kurang 458.509 baris dengan angka yang PERSIS SAMA tiap run.
+
+Karena itu PK komposit tanpa partisi apa pun tetap SATU task, tapi lewat
+`key_span` dengan rentang `(None, None)`: tuple PK penuh, batas bawah sargable,
+kursor per halaman, dan rekonsiliasi frontier yang mendeteksi lubangnya.
+
 **Kursor span harus sargable.** Perbandingan tuple `(a,b,c,d) > (...)` benar
 secara logika tapi tak bisa dipakai optimizer untuk MEMPOSISIKAN indeks. Kalau
 batas bawah span tetap dipatok di `lo`, server memindai dari awal span lalu

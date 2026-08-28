@@ -116,6 +116,23 @@ def build_plan(metas, batch, target_bytes=None):
                     tasks.append(DumpTask(est_rows=per, pk_col=m["pk_cols"][0],
                                           pk_cols=list(m["pk_cols"]),
                                           lo=lo, hi=hi, **kw))
+            elif len(m["pk_cols"]) > 1:
+                # PK KOMPOSIT tanpa partisi apa pun. `keyset` berpaginasi
+                # dengan `lead > terakhir`, yang cuma benar kalau lead UNIK:
+                # begitu satu halaman berakhir di tengah kelompok baris yang
+                # berbagi nilai lead, sisa kelompok itu hilang selamanya — dan
+                # saat resume `MAX(lead)` sudah di ujung tabel, jadi tabelnya
+                # terlihat selesai padahal bolong. Terukur di t3_katam_lahan:
+                # 47,7 juta baris / 1,34 juta ID_ADMIN unik, kurang 458.509
+                # baris dengan angka yang sama persis tiap run.
+                # Satu span tak terbatas memakai jalur key_span: tuple PK
+                # penuh, batas bawah sargable, kursor per halaman, dan
+                # rekonsiliasi frontier yang mendeteksi lubangnya.
+                tasks.append(DumpTask(est_rows=m["rows"],
+                                      pk_col=m["pk_cols"][0],
+                                      pk_cols=list(m["pk_cols"]),
+                                      lo=None, hi=None,
+                                      **dict(common, lane="key_span")))
             else:
                 tasks.append(DumpTask(est_rows=m["rows"],
                                       pk_col=m["pk_cols"][0],

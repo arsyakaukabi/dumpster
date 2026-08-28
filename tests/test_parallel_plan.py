@@ -43,7 +43,7 @@ def _meta(table, pk_cols, col_types, rows, lane=None, mn=None, mx=None):
 def test_build_plan_lanes_and_order():
     metas = [
         _meta("small_off", [], {"x": "int"}, 50),                     # offset
-        _meta("comp", ["a", "b"], {"a": "int", "b": "int"}, 9000),    # keyset
+        _meta("comp", ["a", "b"], {"a": "int", "b": "int"}, 9000),    # key_span
         _meta("big", ["id"], {"id": "bigint"}, 100000, mn=1, mx=100000),  # pk_range
     ]
     tasks = P.build_plan(metas, batch=25000)
@@ -51,7 +51,7 @@ def test_build_plan_lanes_and_order():
     assert len(tasks) == 6
     lanes = {(t.table, t.lane) for t in tasks}
     assert ("small_off", "offset") in lanes
-    assert ("comp", "keyset") in lanes
+    assert ("comp", "key_span") in lanes   # PK komposit: keyset tak aman
     assert ("big", "pk_range") in lanes
     # LPT: first task is the largest est_rows
     assert tasks[0].est_rows == max(t.est_rows for t in tasks)
