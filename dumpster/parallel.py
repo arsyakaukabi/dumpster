@@ -60,6 +60,10 @@ class DumpTask:
     avg_row_len: int = 0       # AVG_ROW_LENGTH -> tebakan awal ukuran batch
     resume_after: int = None   # keyset: precomputed MAX(pk) already in dest (None = start from beginning)
     resume_offset: int = 0     # offset: precomputed COUNT(*) already in dest
+    # key_span: posisi PK terakhir yang SUDAH masuk tujuan untuk span ini.
+    # Tanpa ini, span yang terpotong diulang dari awal -- semua barisnya
+    # ditarik ulang lewat Tor lalu dibuang INSERT IGNORE.
+    resume_cursor: dict = None
 
 
 def build_plan(metas, batch, target_bytes=None):
@@ -209,6 +213,10 @@ class WriteItem:
     #   wire_bytes = byte JSON NYATA di jaringan -> kecepatan unduh
     src_bytes: int = 0
     wire_bytes: int = 0
+    # key_span: posisi PK di akhir halaman ini, dan span pemiliknya. Ditulis
+    # writer SETELAH datanya masuk, jadi kursor tak pernah mendahului data.
+    cursor: dict = None
+    span: tuple = None
 
 
 _SENTINEL = object()
@@ -241,15 +249,26 @@ class Writer(threading.Thread):
                 if self.error is not None:
                     continue            # tetap drain antrian, jangan menulis lagi
                 self.sink.execute(item.insert_sql)
+                stored = self._stored(item)
+                if item.cursor is not None:
+                    lo, hi = item.span
+                    self.sink.record_cursor(item.table, lo, hi, item.cursor)
                 if item.done_key is not None:
                     lo, hi = item.done_key
                     if item.done_kind == "kv":
                         self.sink.record_done_kv(item.table, lo, hi, item.nrows)
                     else:
                         self.sink.record_done(item.table, lo, hi, item.nrows)
-                self.written += item.nrows
-                self.on_rows(item.nrows)
-                self.on_bytes(item.src_bytes, item.wire_bytes)
+                    if item.span is not None:
+                        self.sink.clear_cursor(item.table, *item.span)
+                self.written += stored
+                self.on_rows(stored)
+                # Byte SUMBER dipotong seukuran yang benar-benar tersimpan;
+                # byte KAWAT tidak -- duplikat tetap lewat kabel.
+                src = item.src_bytes
+                if stored != item.nrows and item.nrows:
+                    src = item.src_bytes * stored // item.nrows
+                self.on_bytes(src, item.wire_bytes)
             except Exception as e:      # noqa: BLE001
                 if self.error is None:
                     self.error = e
@@ -257,6 +276,22 @@ class Writer(threading.Thread):
                         self.abort.set()
             finally:
                 self.q.task_done()
+
+    def _stored(self, item):
+        """Baris yang BENAR-BENAR masuk tujuan, bukan yang ditarik.
+
+        INSERT IGNORE membuang duplikat diam-diam. Kalau progres menghitung
+        yang ditarik, angkanya melar melewati isi tujuan -- dan run berikutnya,
+        yang menghitung ulang dari COUNT(*), terlihat seperti mundur."""
+        if not item.nrows:
+            return 0
+        rc = getattr(self.sink, "rowcount", None)
+        if rc is None:
+            return item.nrows              # sink lama/tiruan: apa adanya
+        n = rc()
+        if n is None or not 0 <= n <= item.nrows:
+            return item.nrows
+        return n
 
     def close(self):
         self.q.put(_SENTINEL)
@@ -395,7 +430,9 @@ def fetch_key_span(client, task, batch, target_bytes=None):
     pk_cols = task.pk_cols or [task.pk_col]
     col_types = {c[0]: c[1] for c in task.columns}
     ctl = _controller(task, batch, target_bytes)
-    cursor = None
+    # Lanjut dari posisi terakhir yang sudah tercatat (diisi main thread dari
+    # _dumpster_cursor). None = span ini memang belum tersentuh.
+    cursor = task.resume_cursor
     while True:
         # Kursor tuple PK PENUH, bukan OFFSET. OFFSET memaksa server memindai
         # lalu MEMBUANG `offset` baris tiap halaman (O(N^2) di dalam span);
@@ -422,12 +459,14 @@ def fetch_key_span(client, task, batch, target_bytes=None):
             break
         vals = _values_clause(rows, task.columns)
         insert = f"INSERT IGNORE INTO `{task.table}` ({cols}) VALUES\n{vals}"
+        cursor = {c: rows[-1][c] for c in pk_cols}
         yield WriteItem(task.table, insert, len(rows), None, "pk",
                         src_bytes=len(rows) * (task.avg_row_len or 0),
-                        wire_bytes=_measured(client) or 0)
-        cursor = rows[-1]
-    # penanda: span selesai -> resume melewatinya utuh
-    yield WriteItem(task.table, "SELECT 1", 0, (task.lo, task.hi), "kv")
+                        wire_bytes=_measured(client) or 0,
+                        cursor=cursor, span=(task.lo, task.hi))
+    # penanda: span selesai -> resume melewatinya utuh, kursornya dibuang
+    yield WriteItem(task.table, "SELECT 1", 0, (task.lo, task.hi), "kv",
+                    span=(task.lo, task.hi))
 
 
 def fetch_keyset(client, task, batch, target_bytes=None):

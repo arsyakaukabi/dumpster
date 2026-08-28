@@ -697,6 +697,25 @@ class QueryTimeout(Exception):
     harus MENGECILKAN batch (lihat BatchController)."""
 
 
+# Status yang dilaporkan PROXY di depan target, bukan aplikasinya. Semuanya
+# transient: 504 = upstream kehabisan waktu (identik dengan timeout soket kita
+# sendiri, cuma pelapornya beda), 502/503/429 = sibuk/overload. Sebelumnya
+# semua HTTP >= 400 dianggap "jawaban server sungguhan = bug" dan mematikan
+# SELURUH run — satu 504 membunuh 20 worker setelah 8 menit kerja.
+_HTTP_TIMEOUT = {504}
+_HTTP_BUSY = {502, 503, 429}
+
+
+def http_failure_kind(status):
+    """-> "timeout" (kecilkan batch) | "retry" (backoff) | None (fatal/OK)."""
+    status = int(status or 0)
+    if status in _HTTP_TIMEOUT:
+        return "timeout"
+    if status in _HTTP_BUSY:
+        return "retry"
+    return None
+
+
 def classify_failure(exc):
     """Klasifikasi kegagalan transport -> 'timeout' | 'connection' | 'other'.
 
@@ -823,6 +842,29 @@ class Tarik:
             REQLOG.record("POST", self.url, payload, status=status,
                           latency=lat, response=text, error=None, phase="LOKAL")
             if status >= 400:
+                gw = http_failure_kind(status)
+                if gw == "timeout":
+                    # Sama persis dengan timeout soket: upstream kehabisan
+                    # waktu, payload-nya yang kebesaran. Serahkan ke pemanggil
+                    # supaya batch dikecilkan; identitas & circuit DIPERTAHANKAN.
+                    LIVE.note_retry()
+                    log(f"HTTP {status} dari gateway setelah {lat:.0f}s — "
+                        f"batch akan dikecilkan (identitas dipertahankan)", "!")
+                    raise QueryTimeout(
+                        f"HTTP {status} pada SQL: {sql_brief(sql)}")
+                if gw == "retry" and attempt <= self.retries:
+                    wait = self.retry_wait * attempt
+                    log(f"HTTP {status} (gateway sibuk) — percobaan "
+                        f"{attempt}/{self.retries + 1}", "!")
+                    if self.security and self.rotate_on_retry:
+                        try:
+                            self.security.new_identity()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    LIVE.note_retry()
+                    LIVE.set_local(f"backoff {wait:.0f}s sebelum retry")
+                    time.sleep(wait)
+                    continue
                 try:
                     detail = json.loads(text).get("detail", text)
                 except Exception:
@@ -971,6 +1013,65 @@ def catalog_covers(catalog, tables):
     if not catalog or not tables:
         return False
     return all(name in catalog for name in tables)
+
+
+def span_where(lead_col, pk_cols, lo, hi, upto=None, col_types=None):
+    """WHERE untuk satu span, opsional dibatasi sampai tuple PK `upto`.
+
+    SATU pembangun dipakai untuk sumber DAN tujuan: verifikasi frontier
+    membandingkan jumlah baris di kedua sisi, dan perbedaan predikat sekecil
+    apa pun akan membuat perbandingan itu tak berarti."""
+    types = col_types or {}
+    cond = []
+    if lo is not None:
+        cond.append(f"`{lead_col}` > {sql_lit(lo)}")
+    if hi is not None:
+        cond.append(f"`{lead_col}` <= {sql_lit(hi)}")
+    if upto is not None:
+        lhs = ", ".join(f"`{c}`" for c in pk_cols)
+        rhs = ", ".join(fmt_value(upto[c], types.get(c)) for c in pk_cols)
+        cond.append(f"({lhs}) <= ({rhs})")
+    return ("WHERE " + " AND ".join(cond)) if cond else ""
+
+
+def reconcile_span_cursor(t, db, sink, task, log=None):
+    """Titik lanjut untuk satu span `key_span`.
+
+    Checkpoint hanya tahu sejauh mana run YANG MENULIS KURSOR berjalan. Tujuan
+    bisa memuat jauh lebih banyak — run-run lama mengulang tiap span dari awal
+    dan tak pernah mencatat apa pun, tapi barisnya tetap masuk. Diukur pada
+    katam_new: 113 juta baris tersimpan, 0 span tercatat selesai, tiap kursor
+    tertinggal 0,3-2,7 juta baris; resume dari kursor = menarik ulang ~38 juta
+    baris yang langsung dibuang INSERT IGNORE.
+
+    Frontier tujuan dipakai HANYA setelah dibuktikan tak berlubang: jumlah
+    baris (lo, frontier] harus sama di tujuan dan di sumber. Kalau beda,
+    melompat ke frontier akan MELEWATI baris selamanya — jadi kursor lama yang
+    dipakai dan span itu dijalani seperti biasa."""
+    saved = sink.load_cursor(task.table, task.lo, task.hi)
+    pk_cols = task.pk_cols or [task.pk_col]
+    where = span_where(task.pk_col, pk_cols, task.lo, task.hi)
+    front = sink.span_frontier(task.table, pk_cols, where)
+    if front is None:
+        return saved
+    # Samakan bentuk dengan yang tersimpan (JSON) supaya bisa dibandingkan.
+    front = json.loads(json.dumps(front, default=str))
+    if front == saved:
+        return saved                 # keadaan normal: tak ada yang perlu dicek
+    types = {c: ty for c, ty in (task.columns or [])}
+    w2 = span_where(task.pk_col, pk_cols, task.lo, task.hi,
+                    upto=front, col_types=types)
+    dest_n = sink.span_count(task.table, w2)
+    src_n = int(t.query(f"SELECT COUNT(*) AS c FROM `{db}`.`{task.table}` "
+                        f"{w2}")[0]["c"])
+    if dest_n != src_n:
+        if log:
+            log(f"`{task.table}` span ({task.lo}, {task.hi}]: tujuan {dest_n} "
+                f"vs sumber {src_n} baris — ada lubang, span dijalani ulang",
+                "!", 2)
+        return saved
+    sink.record_cursor(task.table, task.lo, task.hi, front)
+    return front
 
 
 def total_source_bytes(catalog, tables):
@@ -1435,6 +1536,19 @@ class MariaDBSink:
             " n   BIGINT NOT NULL,"
             " ts  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
             " PRIMARY KEY (k), KEY tbl_idx (tbl)) ENGINE=InnoDB")
+        # Posisi DI DALAM satu span key_span. done_kv baru ditulis saat span
+        # habis; tanpa tabel ini, span yang sedang jalan saat proses berhenti
+        # diulang dari awal -- pada tabel raksasa itu giga-byte yang ditarik
+        # ulang lewat Tor hanya untuk dibuang INSERT IGNORE.
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS `_dumpster_cursor` ("
+            " k   CHAR(40) NOT NULL,"
+            " tbl VARCHAR(255) NOT NULL,"
+            " lo  TEXT, hi TEXT,"
+            " cur_json LONGTEXT NOT NULL,"
+            " ts  TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+            "     ON UPDATE CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (k), KEY tbl_idx (tbl)) ENGINE=InnoDB")
 
     def ensure_catalog(self):
         """Katalog discovery per-DB tujuan. Dipanggil setelah USE <db>."""
@@ -1526,6 +1640,49 @@ class MariaDBSink:
         self.cur.execute(
             "SELECT lo, hi FROM `_dumpster_done_kv` WHERE tbl=%s", (table,))
         return {(lo, hi) for lo, hi in self.cur.fetchall()}
+
+    def record_cursor(self, table, lo, hi, cur):
+        """Simpan posisi PK terakhir di dalam satu span (writer, SETELAH data
+        commit). Di-UPSERT: satu baris per span, bukan satu per halaman."""
+        self.cur.execute(
+            "INSERT INTO `_dumpster_cursor` (k, tbl, lo, hi, cur_json) "
+            "VALUES (%s, %s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE cur_json = VALUES(cur_json)",
+            (self._kv_key(table, lo, hi), table, str(lo), str(hi),
+             json.dumps(cur, default=str)))
+
+    def load_cursor(self, table, lo, hi):
+        """Posisi tersimpan untuk satu span; None bila belum pernah ditulis."""
+        self.cur.execute(
+            "SELECT cur_json FROM `_dumpster_cursor` WHERE k=%s",
+            (self._kv_key(table, lo, hi),))
+        row = self.cur.fetchone()
+        return json.loads(row[0]) if row else None
+
+    def clear_cursor(self, table, lo, hi):
+        """Span selesai -> kursornya tak berguna lagi."""
+        self.cur.execute("DELETE FROM `_dumpster_cursor` WHERE k=%s",
+                         (self._kv_key(table, lo, hi),))
+
+    def span_frontier(self, table, pk_cols, where):
+        """Tuple PK TERBESAR yang tersimpan di dalam satu span; None bila span
+        itu masih kosong. `ORDER BY pk DESC LIMIT 1` di bawah predikat rentang
+        = satu seek ke ujung indeks, bukan pemindaian."""
+        cols = ", ".join(f"`{c}`" for c in pk_cols)
+        order = ", ".join(f"`{c}` DESC" for c in pk_cols)
+        self.cur.execute(
+            f"SELECT {cols} FROM `{table}` {where} ORDER BY {order} LIMIT 1")
+        row = self.cur.fetchone()
+        return dict(zip(pk_cols, row)) if row else None
+
+    def span_count(self, table, where):
+        self.cur.execute(f"SELECT COUNT(*) FROM `{table}` {where}")
+        return int(self.cur.fetchone()[0])
+
+    def rowcount(self):
+        """Baris yang benar-benar terpengaruh statement terakhir. Untuk
+        INSERT IGNORE = jumlah yang MASUK, duplikat tak dihitung."""
+        return self.cur.rowcount
 
     def record_done(self, table, lo, hi, n):
         """Catat satu jendela PK selesai (dipanggil writer SETELAH data commit)."""
@@ -2037,6 +2194,9 @@ def main():
                         task.resume_after = sink.max_pk(task.table, task.pk_col)
                     elif task.lane == "offset":
                         task.resume_offset = sink.count_dest(task.table)
+                    elif task.lane == "key_span":
+                        task.resume_cursor = reconcile_span_cursor(
+                            t, db, sink, task, log=log)
 
                 summary = PL.run_parallel(
                     resumed, make_client=_make_client, sink=sink,
