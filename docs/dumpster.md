@@ -324,6 +324,23 @@ waktu; yang berbeda hanya SIAPA yang melapor (proxy di depan target, bukan
 socket kita). Sebelum ini, satu 504 memasang `ctx["fatal"]` dan mematikan 20
 worker sekaligus setelah 8 menit kerja pada run `katam` yang nyata.
 
+**Kursor span harus sargable.** Perbandingan tuple `(a,b,c,d) > (...)` benar
+secara logika tapi tak bisa dipakai optimizer untuk MEMPOSISIKAN indeks. Kalau
+batas bawah span tetap dipatok di `lo`, server memindai dari awal span lalu
+membuang semua baris sampai lewat kursor — biayanya sebanding JARAK kursor dari
+`lo`, dan sama sekali tak terpengaruh `LIMIT`. Karena itu batas bawah dimajukan
+ke nilai kursor (sudah tersirat oleh tuple-nya, jadi cakupan tak berubah):
+
+| | `Handler_read_next` untuk 2.808 baris |
+|---|---|
+| `lead > lo` (dipatok di awal span) | 902.802 |
+| `lead >= kursor` | 2.812 |
+
+Gejalanya di run `katam`: `LIMIT` dikecilkan 16x (2808 → 175) sementara latensi
+TIDAK bergerak (~61 detik, mentok di batas gateway 60s), jadi tiap halaman
+berakhir 504 dan tak ada data yang masuk. Ukuran batch tak pernah bisa menolong
+kalau biayanya ada di PENCARIAN, bukan di muatan.
+
 **Jebakan identitas modul.** `blind_dump_http.py` adalah entry point sekaligus
 library: dijalankan sebagai skrip namanya `__main__`, lalu `parallel.py`
 meng-`import blind_dump_http` — file yang SAMA — sehingga Python memuatnya DUA

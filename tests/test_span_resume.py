@@ -57,13 +57,17 @@ def test_span_resumes_from_the_persisted_cursor():
     assert "(`ID_DESA`, `TAHUN`) > ('b7', 3)" in c.queries[0], c.queries[0]
 
 
-def test_resumed_span_keeps_its_own_bounds():
-    """Kursor tak boleh menghapus batas span — kalau hilang, worker ini
-    menyerempet wilayah worker lain."""
+def test_resumed_span_stays_inside_its_own_territory():
+    """Kursor tak boleh melebarkan wilayah worker ini.
+
+    Batas ATAS wajib bertahan — tanpa itu worker ini menyerempet wilayah
+    tetangganya. Batas BAWAH-nya kini nilai kursor, bukan `lo` span: kursor
+    selalu berada DI DALAM span, jadi batasnya justru lebih ketat, bukan lebih
+    longgar. Lihat test_span_sargable.py untuk alasan performanya."""
     c = _Pages([[]])
     list(P.fetch_key_span(c, _task("b", "d", {"ID_DESA": "b7", "TAHUN": 3}),
                           100))
-    assert "`ID_DESA` > 'b'" in c.queries[0]
+    assert "`ID_DESA` >= 'b7'" in c.queries[0]      # >= 'b', jadi tetap di dalam
     assert "`ID_DESA` <= 'd'" in c.queries[0]
 
 
